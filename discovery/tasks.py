@@ -18,6 +18,7 @@ Schedule (set up via Django admin → Periodic Tasks):
     discovery.run_all_seeds      Every 5 minutes
 """
 import logging
+import re
 from datetime import timedelta
 
 from celery import shared_task
@@ -56,17 +57,33 @@ def _store_discovered_urls(seed: SeedSource, items: list[dict]) -> dict:
     never creates duplicates — the unique constraint on url_hash handles it
     silently at the database level.
 
-    Returns a summary dict: {attempted, new, skipped_duplicate, skipped_keyword}
+    Returns a summary dict:
+        {attempted, new, skipped_duplicate, skipped_keyword, skipped_excluded}
     """
-    keywords           = seed.keywords
-    to_create          = []
-    seen_hashes        = set()
-    skipped_keyword    = 0
-    skipped_duplicate  = 0
+    keywords            = seed.keywords
+    exclude_pattern_str = (seed.meta or {}).get("exclude_url_pattern")
+    exclude_pattern     = re.compile(exclude_pattern_str, re.IGNORECASE) if exclude_pattern_str else None
+    to_create           = []
+    seen_hashes         = set()
+    skipped_keyword     = 0
+    skipped_duplicate   = 0
+    skipped_excluded    = 0
 
     for item in items:
         url = item.get("url", "").strip()
         if not url:
+            continue
+
+        # URL exclusion (meta["exclude_url_pattern"], optional) — for when a
+        # feed/page mixes in URLs that belong to a different, dedicated seed.
+        # Concrete case: an outlet's regular RSS feed includes its weekly
+        # "epaper" stub posts alongside real articles; without this, that
+        # generic seed (crawled far more often) permanently wins the global
+        # url_hash race against the seed dedicated to those stub posts
+        # (fetcher/print_cover.py), since DiscoveredURL uniqueness is global,
+        # not per-seed — whichever seed discovers a URL first "owns" it.
+        if exclude_pattern and exclude_pattern.search(url):
+            skipped_excluded += 1
             continue
 
         # Keyword filter
@@ -114,6 +131,7 @@ def _store_discovered_urls(seed: SeedSource, items: list[dict]) -> dict:
         "new":                actually_new,
         "skipped_duplicate":  skipped_duplicate + (len(to_create) - actually_new),
         "skipped_keyword":    skipped_keyword,
+        "skipped_excluded":   skipped_excluded,
     }
 
 

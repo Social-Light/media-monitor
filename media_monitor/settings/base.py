@@ -20,6 +20,11 @@ env = environ.Env(
     ALLOWED_HOSTS=(list, []),
     SENTRY_DSN=(str, ""),
     MEDIA_MONITOR_WEBHOOK_SECRET=(str, ""),
+    ARTICLE_EXTRACTOR_URL=(str, "http://extractor:8001"),
+    ARTICLE_EXTRACTOR_SHARED_SECRET=(str, ""),
+    PLATFORM_BASE_URL=(str, "http://web:8000"),
+    PRINT_COVER_WEBHOOK_SECRET=(str, ""),
+    PRINT_COVER_MAX_IMAGE_MB=(int, 15),
 )
 
 # ── Core ──────────────────────────────────────────────────────────────────────
@@ -234,6 +239,18 @@ EMAIL_USE_TLS       = env.bool("EMAIL_USE_TLS",  default=True)
 
 # ── Integration ───────────────────────────────────────────────────────────────
 MEDIA_MONITOR_WEBHOOK_SECRET = env("MEDIA_MONITOR_WEBHOOK_SECRET")
+
+# Print-cover pipeline (fetcher/print_cover.py): OCRs a newspaper's front-page
+# cover image via article-extractor, then bridges the result into the
+# platform's PrintArticle via a dedicated webhook. Two distinct secrets — one
+# per hop — deliberately not reusing MEDIA_MONITOR_WEBHOOK_SECRET, which
+# already authenticates a different, unrelated integration (this service's own
+# *outbound* per-Alert webhook calls in alerts/notifications.py).
+ARTICLE_EXTRACTOR_URL           = env("ARTICLE_EXTRACTOR_URL")
+ARTICLE_EXTRACTOR_SHARED_SECRET = env("ARTICLE_EXTRACTOR_SHARED_SECRET")
+PLATFORM_BASE_URL               = env("PLATFORM_BASE_URL")
+PRINT_COVER_WEBHOOK_SECRET      = env("PRINT_COVER_WEBHOOK_SECRET")
+PRINT_COVER_MAX_IMAGE_MB        = env.int("PRINT_COVER_MAX_IMAGE_MB")
 
 # ── Django REST Framework ─────────────────────────────────────────────────────
 REST_FRAMEWORK = {

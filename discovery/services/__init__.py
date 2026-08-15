@@ -22,6 +22,7 @@ from .sitemap        import fetch_sitemap, discover_sitemap_url
 from .link_extractor import extract_links
 from .search_api     import search
 from .apify          import fetch_mentions
+from .print_cover    import discover_print_covers
 
 from platform_sync.models import Organization
 
@@ -34,6 +35,7 @@ __all__ = [
     "extract_links",
     "search",
     "fetch_mentions",
+    "discover_print_covers",
     "active_organisation_keywords",
     "run_discovery",
 ]
@@ -87,7 +89,7 @@ def run_discovery(seed) -> list[dict]:
         seed_url   — allowed_domains (list[str]),
                      article_links_only (bool, default True),
                      max_links (int, default 50)
-        search_api — provider ("bing" | "google", default "bing"),
+        search_api — provider ("bing" | "google" | "serper", default "bing"),
                      query (str, defaults to seed.name),
                      count (int, default 20)
         social     — platform ("x" | "facebook" | "instagram" | "linkedin"),
@@ -100,6 +102,9 @@ def run_discovery(seed) -> list[dict]:
                      query (str | list, defaults to seed keywords then name),
                      max_items (int, default settings APIFY_MAX_ITEMS),
                      actor_input (dict, optional Actor-input overrides)
+        print_cover — post_url_pattern (str, regex a stub post URL must fully
+                       match — required in practice, see print_cover.py),
+                       max_links (int, default 20)
     """
     from discovery.models import SourceType
 
@@ -174,6 +179,14 @@ def run_discovery(seed) -> list[dict]:
         return fetch_mentions(
             platform=platform, terms=terms,
             max_items=max_items, actor_input=actor_input,
+        )
+
+    # ── Print cover (epaper stub post discovery) ────────────────────────────────
+    elif source_type == SourceType.PRINT_COVER:
+        return discover_print_covers(
+            seed.url,
+            post_url_pattern=meta.get("post_url_pattern"),
+            max_links=meta.get("max_links", 20),
         )
 
     # ── Manual / unknown ──────────────────────────────────────────────────────

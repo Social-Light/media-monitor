@@ -24,12 +24,13 @@ class SourceType(models.TextChoices):
     How this seed source is crawled.
     Determines which discovery service is used at runtime.
     """
-    RSS        = "rss",        "RSS / Atom Feed"
-    SITEMAP    = "sitemap",    "XML Sitemap"
-    SEED_URL   = "seed_url",   "Seed URL (link extraction)"
-    SEARCH_API = "search_api", "Search API (Bing / Google)"
-    SOCIAL     = "social",     "Social Media (Apify)"
-    MANUAL     = "manual",     "Manually Added"
+    RSS         = "rss",         "RSS / Atom Feed"
+    SITEMAP     = "sitemap",     "XML Sitemap"
+    SEED_URL    = "seed_url",    "Seed URL (link extraction)"
+    SEARCH_API  = "search_api",  "Search API (Bing / Google)"
+    SOCIAL      = "social",      "Social Media (Apify)"
+    PRINT_COVER = "print_cover", "Print Cover Image (epaper stub)"
+    MANUAL      = "manual",      "Manually Added"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
