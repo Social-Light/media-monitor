@@ -26,6 +26,7 @@ coverage ranks identically to coverage the platform ingests itself.
 Existing coverage is never duplicated — (organization, url) is checked first.
 """
 import logging
+import re
 
 from django.conf import settings
 from django.utils import timezone
@@ -79,11 +80,26 @@ def _published_date(parsed_article):
 
 
 def _matched_terms(terms, title: str, body: str) -> list:
-    """Return the original-cased terms found (case-insensitively) in title or body."""
+    """
+    Return the original-cased terms found (case-insensitively, on a word
+    boundary) in title or body.
+
+    Word-boundary, not plain substring: a naive `needle in haystack` check
+    means a short keyword silently matches inside an unrelated longer word —
+    confirmed live: Launch Comms' keyword "NESC" was matching every post
+    mentioning UNESCO, misattributing L'Oréal-UNESCO content to BPC. Several
+    other orgs carry equally short, equally exploitable terms (e.g. Botswana
+    Oil's "BOL", which collides with "bolt"/"symbol"/etc.) — \b makes the
+    match require the term to stand on its own, not sit inside a longer word.
+    """
+    haystack = f"{title}\n{body}"
     matched = []
     for term in terms:
-        needle = term.strip().lower()
-        if needle and (needle in title or needle in body):
+        needle = term.strip()
+        if not needle:
+            continue
+        pattern = r"\b" + re.escape(needle.lower()) + r"\b"
+        if re.search(pattern, haystack):
             matched.append(term)
     return matched
 
