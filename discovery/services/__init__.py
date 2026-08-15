@@ -22,6 +22,7 @@ from .sitemap        import fetch_sitemap, discover_sitemap_url
 from .link_extractor import extract_links
 from .search_api     import search
 from .apify          import fetch_mentions
+from .facebook_graph import fetch_pages_posts
 from .print_cover    import discover_print_covers
 
 from platform_sync.models import Organization
@@ -35,6 +36,7 @@ __all__ = [
     "extract_links",
     "search",
     "fetch_mentions",
+    "fetch_pages_posts",
     "discover_print_covers",
     "active_organisation_keywords",
     "run_discovery",
@@ -93,15 +95,26 @@ def run_discovery(seed) -> list[dict]:
                      query (str, defaults to seed.name),
                      count (int, default 20)
         social     — platform ("x" | "facebook" | "instagram" | "linkedin"),
-                     from_orgs (bool — if true, search terms come from the active
-                       platform organisations' keywords, one search per keyword;
-                       ignores query),
+                     provider ("apify", default | "graph_api" — Facebook only,
+                       direct Meta Graph API call, no Apify — see
+                       discovery/services/facebook_graph.py),
+                     · provider="graph_api" also reads:
+                       page_ids (list[str]) or page_id (str) — required,
+                       access_token (str, optional per-seed override of
+                         settings CRAWLER["FACEBOOK_ACCESS_TOKEN"]),
+                       limit (int, default 25), graph_version (str, optional),
+                     from_orgs (bool — apify path only; if true, search terms
+                       come from the active platform organisations' keywords,
+                       one search per keyword; ignores query),
                      keyword_categories (list, only with from_orgs; which keyword
                        categories to search — defaults to ["brand"] for cost
                        control; null = all categories),
-                     query (str | list, defaults to seed keywords then name),
-                     max_items (int, default settings APIFY_MAX_ITEMS),
-                     actor_input (dict, optional Actor-input overrides)
+                     query (str | list, apify path only, defaults to seed
+                       keywords then name),
+                     max_items (int, apify path only, default settings
+                       APIFY_MAX_ITEMS),
+                     actor_input (dict, apify path only, optional Actor-input
+                       overrides)
         print_cover — post_url_pattern (str, regex a stub post URL must fully
                        match — required in practice, see print_cover.py),
                        max_links (int, default 20)
@@ -148,11 +161,35 @@ def run_discovery(seed) -> list[dict]:
             count=meta.get("count", 20),
         )
 
-    # ── Social media (Apify) ────────────────────────────────────────────────────
+    # ── Social media (Apify, or a direct-to-platform official API) ──────────────
     elif source_type == SourceType.SOCIAL:
         platform    = meta.get("platform", "x")
         max_items   = meta.get("max_items")
         actor_input = meta.get("actor_input")
+
+        # Official-API path (currently: Facebook Graph API only — see
+        # discovery/services/facebook_graph.py's module docstring for why
+        # this is Page-based, not keyword search, and what access tier it
+        # needs). Page-based sources don't fit the from_orgs/terms model
+        # below at all, so this branches out before it.
+        if meta.get("provider") == "graph_api":
+            if platform != "facebook":
+                logger.warning(
+                    "run_discovery: provider=graph_api only supports platform="
+                    "'facebook' today (seed=%d requested '%s')", seed.pk, platform,
+                )
+                return []
+            page_ids = meta.get("page_ids") or ([meta["page_id"]] if meta.get("page_id") else [])
+            if not page_ids:
+                logger.warning(
+                    "run_discovery: provider=graph_api needs meta['page_ids'] "
+                    "or meta['page_id'] (seed=%d)", seed.pk,
+                )
+                return []
+            return fetch_pages_posts(
+                page_ids, seed_meta=meta, limit=meta.get("limit", 25),
+                graph_version=meta.get("graph_version"),
+            )
 
         # Org-driven: pull search terms from the active platform organisations and
         # run one search per keyword, so the search set always matches what the

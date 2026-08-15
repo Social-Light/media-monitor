@@ -192,6 +192,15 @@ CRAWLER = {
         "instagram": env("APIFY_ACTOR_INSTAGRAM", default="apify/instagram-scraper"),
         "linkedin":  env("APIFY_ACTOR_LINKEDIN",  default="apimaestro/linkedin-posts-search-scraper-no-cookies"),
     },
+
+    # ── Facebook Graph API (official, non-Apify path) ───────────────────────
+    # Direct-to-Meta alternative to the Apify "facebook" actor above — see
+    # discovery/services/facebook_graph.py's module docstring for the access-
+    # tier distinction (Pages you administer vs. third-party Pages, which
+    # need Meta App Review). One shared long-lived Page/User token by default;
+    # a seed can override per-page via meta["access_token"].
+    "FACEBOOK_ACCESS_TOKEN":  env("FACEBOOK_ACCESS_TOKEN",  default=""),
+    "FACEBOOK_GRAPH_VERSION": env("FACEBOOK_GRAPH_VERSION", default="v21.0"),
 }
 
 # ── Elasticsearch ─────────────────────────────────────────────────────────────
