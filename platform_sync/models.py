@@ -262,6 +262,16 @@ class SocialMediaPost(models.Model):
     reach = models.IntegerField(default=0)
     relevancy = models.FloatField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
+    # Same drift this mirror's siblings (CompetitorArticle, OnlineArticle)
+    # already got fixed for: the platform added this NOT NULL column after
+    # this model was written (managed=False, so Django never auto-detected
+    # it). Confirmed live tonight — every social-post bridge insert was
+    # failing with a not-null violation, silently, since the calling code
+    # (fetcher/social_ingest.py) wraps the bridge call in a try/except that
+    # only logs. This omission predates tonight's Facebook/Tavily work; it
+    # affected every existing Apify-sourced social post (LinkedIn/X/
+    # Instagram/Facebook) too, not just the new path.
+    is_archived = models.BooleanField(default=False)
 
     def __str__(self):
         return self.headline[:60]
