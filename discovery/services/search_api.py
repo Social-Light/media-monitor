@@ -327,20 +327,38 @@ def _resolve_tavily_url(url: str, session) -> str:
     return match.group(1) if match else url
 
 
-def search_tavily(query: str, count: int = 20, days: int = 7) -> list[dict]:
+def search_tavily(query: str, count: int = 20, days: int = 7, topic: str = "news",
+                   include_domains: list[str] | None = None) -> list[dict]:
     """
-    Query the Tavily Search API with topic="news".
+    Query the Tavily Search API.
 
     Free tier: 1,000 credits/month, renews every month, no card required — a
-    basic news search costs 1 credit, so this covers roughly 1,000 discovery
+    basic search costs 1 credit, so this covers roughly 1,000 discovery
     queries/month shared across every org/seed pointed at this provider.
 
     Args:
-        query: Search string.
-        count: Max results (Tavily caps "basic" depth at 20 per request).
-        days:  How many days back to search. Tavily's "news" topic takes an
-               explicit lookback window in days (unlike Google CSE's
-               dateRestrict codes), so this maps directly.
+        query:           Search string.
+        count:           Max results (Tavily caps "basic" depth at 20/request).
+        days:            How many days back to search. Tavily's "news" topic
+                         takes an explicit lookback window in days (unlike
+                         Google CSE's dateRestrict codes), so this maps
+                         directly. Sent regardless of topic — Tavily ignores
+                         it harmlessly outside "news" topic.
+        topic:           "news" (default — publisher/article results only) or
+                         "general" (everything Tavily indexes, including
+                         social profile/post pages). Use "general" whenever
+                         include_domains targets a non-news site — "news"
+                         topic filters out results that don't look like news
+                         articles, which would drop nearly everything on a
+                         social platform.
+        include_domains: Optional list of domains to restrict results to,
+                         e.g. ["facebook.com"] — the mechanism for "leads
+                         from Facebook" without Apify or a scraper: this
+                         surfaces whatever Facebook Pages/posts Google/Tavily
+                         has actually indexed, which is real but partial —
+                         Facebook blocks search-engine indexing of most post
+                         content, so expect Page profiles, public events, and
+                         posts other sites link to, not full page timelines.
 
     Returns:
         List of article dicts. Empty list if the API key is not configured
@@ -357,13 +375,16 @@ def search_tavily(query: str, count: int = 20, days: int = 7) -> list[dict]:
 
     payload = {
         "query":        query,
-        "topic":        "news",
+        "topic":        topic,
         "days":         days,
         "max_results":  min(count, 20),
         "search_depth": "basic",
     }
+    if include_domains:
+        payload["include_domains"] = include_domains
 
-    logger.info("Tavily news search: '%s' (count=%d, days=%d)", query, count, days)
+    logger.info("Tavily %s search: '%s' (count=%d, days=%d, include_domains=%s)",
+                topic, query, count, days, include_domains or "-")
     response = safe_post(TAVILY_ENDPOINT, session=session, json=payload)
     if response is None:
         return []

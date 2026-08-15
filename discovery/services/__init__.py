@@ -91,9 +91,28 @@ def run_discovery(seed) -> list[dict]:
         seed_url   — allowed_domains (list[str]),
                      article_links_only (bool, default True),
                      max_links (int, default 50)
-        search_api — provider ("bing" | "google" | "serper", default "bing"),
+        search_api — provider ("bing" | "google" | "serper" | "tavily",
+                       default "bing"),
                      query (str, defaults to seed.name),
-                     count (int, default 20)
+                     count (int, default 20),
+                     · provider="tavily" also reads:
+                       days (int, lookback window),
+                       topic ("news", default | "general" — use "general" for
+                         include_domains targeting a non-news site),
+                       include_domains (list[str], e.g. ["facebook.com"] —
+                         restricts results to those domains; see
+                         search_api.search_tavily's docstring for coverage
+                         caveats on social platforms),
+                     ingest_as_social (bool, read in discovery/tasks.py not
+                       here — when true, results skip fetch/parse and are
+                       materialised straight to ParsedArticle like a native
+                       SOCIAL seed, bypassing is_news_article()'s date gate.
+                       Pair with include_domains — a search result on
+                       facebook.com/etc. has no parseable publish date or
+                       body, same problem native social posts already solve),
+                     platform (str, default "facebook" — only used together
+                       with ingest_as_social, as the fallback platform label
+                       when a result's domain isn't recognised)
         social     — platform ("x" | "facebook" | "instagram" | "linkedin"),
                      provider ("apify", default | "graph_api" — Facebook only,
                        direct Meta Graph API call, no Apify — see
@@ -155,11 +174,24 @@ def run_discovery(seed) -> list[dict]:
         # Query defaults to the seed's keyword_filter joined together,
         # falling back to the seed name if no keywords are set.
         default_query = " ".join(seed.keywords) if seed.keywords else seed.name
-        return search(
-            query=meta.get("query", default_query),
-            provider=meta.get("provider", "bing"),
-            count=meta.get("count", 20),
-        )
+        provider = meta.get("provider", "bing")
+        kwargs = {
+            "query":    meta.get("query", default_query),
+            "provider": provider,
+            "count":    meta.get("count", 20),
+        }
+        # Tavily-only tuning — domain-scoped "leads from <site>" searches
+        # (e.g. include_domains=["facebook.com"]) need topic="general" (see
+        # search_tavily's docstring); other providers don't accept these
+        # kwargs at all, so they're only ever added for provider="tavily".
+        if provider == "tavily":
+            if "days" in meta:
+                kwargs["days"] = meta["days"]
+            if "topic" in meta:
+                kwargs["topic"] = meta["topic"]
+            if "include_domains" in meta:
+                kwargs["include_domains"] = meta["include_domains"]
+        return search(**kwargs)
 
     # ── Social media (Apify, or a direct-to-platform official API) ──────────────
     elif source_type == SourceType.SOCIAL:

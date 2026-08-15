@@ -135,6 +135,55 @@ def _store_discovered_urls(seed: SeedSource, items: list[dict]) -> dict:
     }
 
 
+# Reverse of discovery.services.apify.PLATFORM_DOMAINS — used to infer which
+# platform a search-engine-discovered URL belongs to when a search_api seed
+# opts into social-style ingestion (meta["ingest_as_social"]).
+_DOMAIN_PLATFORMS = {
+    "facebook.com":  "facebook",
+    "x.com":         "x",
+    "twitter.com":   "x",
+    "instagram.com": "instagram",
+    "linkedin.com":  "linkedin",
+}
+
+
+def _search_result_to_social_post(item: dict, default_platform: str) -> dict:
+    """
+    Reshape one search_api result dict (url/title/snippet/published_at) into
+    the normalised social-post shape fetcher.social_ingest.ingest_social_post
+    expects (url/platform/author/author_handle/text/title/snippet/
+    published_at/engagement/followers) — see discovery/services/apify.py's
+    module docstring for the canonical shape.
+
+    Why this exists: search_api providers (Tavily's include_domains, in
+    practice) can surface real Facebook/etc. posts, but newspaper3k can't
+    parse a body or publish date out of Facebook's JS-rendered markup — the
+    generic fetch_and_parse → is_news_article() pipeline would reject every
+    one of these for lacking a current-month date (verified: Facebook posts
+    fetch fine over plain HTTP, but article.text comes back empty and
+    article.publish_date is always None). A social post is exactly this same
+    problem, already solved: it skips fetch/parse and the date gate entirely,
+    treating the search snippet as the post's full text since that's already
+    the best content available.
+    """
+    url      = item.get("url", "")
+    domain   = url.split("/")[2].lower().removeprefix("www.") if "://" in url else ""
+    platform = _DOMAIN_PLATFORMS.get(domain, default_platform)
+    return {
+        "url":           url,
+        "platform":      platform,
+        "author":        "",
+        "author_handle": "",
+        "text":          item.get("snippet", ""),
+        "title":         item.get("title", ""),
+        "snippet":       item.get("snippet", ""),
+        "published_at":  item.get("published_at"),
+        "engagement":    {},
+        "followers":     0,
+        "source_type":   "social",
+    }
+
+
 def _ingest_social_posts(seed: SeedSource, items: list[dict]) -> dict:
     """
     Ingest social posts (from a SOCIAL seed) directly into ParsedArticles.
@@ -220,9 +269,17 @@ def run_seed_discovery(self, seed_id: int) -> dict:
     # ── Store ──────────────────────────────────────────────────────────────
     # Social posts arrive fully-formed and are materialised directly into
     # ParsedArticles; every other source type stores PENDING DiscoveredURLs for
-    # the fetcher to pick up.
+    # the fetcher to pick up. A search_api seed can opt into the same
+    # fully-formed path via meta["ingest_as_social"] — see
+    # _search_result_to_social_post's docstring for why (Facebook et al.
+    # reached via search results hit the exact same "no parseable date/body"
+    # problem native social posts do, so they need the same bypass).
     if seed.source_type == SourceType.SOCIAL:
         summary = _ingest_social_posts(seed, items)
+    elif seed.source_type == SourceType.SEARCH_API and (seed.meta or {}).get("ingest_as_social"):
+        default_platform = (seed.meta or {}).get("platform", "facebook")
+        social_items = [_search_result_to_social_post(item, default_platform) for item in items]
+        summary = _ingest_social_posts(seed, social_items)
     else:
         summary = _store_discovered_urls(seed, items)
 
