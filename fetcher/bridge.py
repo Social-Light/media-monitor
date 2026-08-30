@@ -31,6 +31,7 @@ import re
 from django.conf import settings
 from django.utils import timezone
 
+from fetcher.online_metrics import calculate_online_ave
 from fetcher.relevancy import compute_relevancy
 from platform_sync.models import (
     CompetitorArticle,
@@ -43,16 +44,41 @@ logger = logging.getLogger(__name__)
 
 VALID_SENTIMENTS = {"positive", "negative", "neutral", "mixed"}
 
+# Geofence: only push articles fetcher/country.py resolved to the ORG'S OWN
+# home country, to Botswana (Social Light's own base — always contextually
+# relevant), or where it couldn't resolve a specific country at all
+# ("International" — see fetcher/country.py's docstring, its guaranteed
+# no-match fallback).
+# Added 2026-08-30 after a full-org search backfill filled every org with
+# false-positive matches on short/generic keywords (Botswana Oil's "BOL"/
+# "BERA" pulling in a Sudanese basketball player, a Belgian athlete, a crypto
+# token; Launch Comms' "BPC"/"NESC" pulling in Indian esports, peptide
+# supplements, Congolese banking) — none of that carried country="Botswana".
+# First applied as a flat Botswana-only filter for every org, which also
+# silently gutted genuinely good coverage for non-Botswana clients (US
+# Embassy Ghana's real Ghana political coverage, L'Oréal South Africa's real
+# brand coverage). Loosened same day to be per-org instead, using
+# Organization.country (already on the model) — e.g. US Embassy Ghana keeps
+# "Ghana"+"Botswana"+"International", Botswana Oil keeps just
+# "Botswana"+"International" (its own country is Botswana already).
+def _passes_geofence(country: str, org) -> bool:
+    allowed = {"Botswana", "International"}
+    org_country = (getattr(org, "country", "") or "").strip()
+    if org_country:
+        allowed.add(org_country)
+    return (country or "").strip() in allowed
+
 # Map the crawler's internal platform key → the value the platform stores in
 # SocialMediaPost.platform (note: X is stored as "Twitter"). Unknown → "Other".
 PLATFORM_VALUE_MAP = {
-    "x":         "Twitter",
-    "twitter":   "Twitter",
-    "facebook":  "Facebook",
-    "instagram": "Instagram",
-    "linkedin":  "LinkedIn",
-    "youtube":   "YouTube",
-    "tiktok":    "TikTok",
+    "x":              "Twitter",
+    "twitter":        "Twitter",
+    "facebook":       "Facebook",
+    "instagram":      "Instagram",
+    "linkedin":       "LinkedIn",
+    "youtube":        "YouTube",
+    "tiktok":         "TikTok",
+    "facebook_group": "Facebook Group",
 }
 
 
@@ -123,6 +149,9 @@ def push_to_platform(parsed_article) -> list:
     country = (parsed_article.country or "")[:100]
 
     for org in Organization.objects.filter(status="active"):
+        if not _passes_geofence(country, org):
+            continue
+
         keywords = list(org.keywords.all())
         matched = _matched_terms([kw.keyword for kw in keywords], title, body)
         if not matched:
@@ -151,10 +180,11 @@ def push_to_platform(parsed_article) -> list:
             sentiment=sentiment,
             coverage="Earned",
             relevancy=relevancy,
+            ave=calculate_online_ave(source or url, sentiment),
         )
         logger.info(
-            "Bridge: OnlineArticle for org '%s' from %s (relevancy=%.2f, terms=%s)",
-            org.name, url, relevancy, matched,
+            "Bridge: OnlineArticle for org '%s' from %s (relevancy=%.2f, ave=%s, terms=%s)",
+            org.name, url, relevancy, article.ave, matched,
         )
         created.append(article)
 
@@ -187,21 +217,24 @@ def push_article_for_org(parsed_article, org, coverage: str = "Earned"):
         keywords=keywords, competitors=competitors,
     )
 
+    source = (parsed_article.source_domain or "")[:200]
+    sentiment = _resolve_sentiment(parsed_article)
     article = OnlineArticle.objects.create(
         organization=org,
-        source=(parsed_article.source_domain or "")[:200],
+        source=source,
         headline=parsed_article.title or "",
         summary=parsed_article.summary or "",
         url=url[:2000],
         date_published=_published_date(parsed_article),
         country=(parsed_article.country or "")[:100],
-        sentiment=_resolve_sentiment(parsed_article),
+        sentiment=sentiment,
         coverage=coverage,
         relevancy=relevancy,
+        ave=calculate_online_ave(source or url, sentiment),
     )
     logger.info(
-        "Bridge: forced OnlineArticle for org '%s' from %s (relevancy=%.2f)",
-        org.name, url, relevancy,
+        "Bridge: forced OnlineArticle for org '%s' from %s (relevancy=%.2f, ave=%s)",
+        org.name, url, relevancy, article.ave,
     )
     return article
 
@@ -225,6 +258,9 @@ def push_competitor_to_platform(parsed_article) -> list:
     country = (parsed_article.country or "")[:100]
 
     for org in Organization.objects.filter(status="active"):
+        if not _passes_geofence(country, org):
+            continue
+
         for competitor in org.competitors.all():
             matched = _matched_terms(competitor.match_terms(), title, body)
             if not matched:
@@ -247,10 +283,11 @@ def push_competitor_to_platform(parsed_article) -> list:
                 country=country,
                 sentiment=sentiment,
                 matched_keywords=", ".join(matched)[:300],
+                ave=calculate_online_ave(source or url, sentiment),
             )
             logger.info(
-                "Bridge: CompetitorArticle for competitor '%s' (org '%s') from %s (terms=%s)",
-                competitor.name, org.name, url, matched,
+                "Bridge: CompetitorArticle for competitor '%s' (org '%s') from %s (ave=%s, terms=%s)",
+                competitor.name, org.name, url, article.ave, matched,
             )
             created.append(article)
 
@@ -294,6 +331,9 @@ def push_social_to_platform(parsed_article) -> list:
     article_country = (parsed_article.country or "")[:100]
 
     for org in Organization.objects.filter(status="active"):
+        if not _passes_geofence(article_country, org):
+            continue
+
         keywords = list(org.keywords.all())
         matched = _matched_terms([kw.keyword for kw in keywords], title, body)
         if not matched:
@@ -308,11 +348,18 @@ def push_social_to_platform(parsed_article) -> list:
             keywords=keywords, competitors=competitors,
         )
 
+        # A Group comment is commentary on a post, not a headline in its own
+        # right — tag it in the title so it reads distinctly from the
+        # group's own posts (and from Page posts) in the platform's list.
+        headline = parsed_article.title or ""
+        if signals.get("is_comment") and not headline.startswith("[Comment]"):
+            headline = f"[Comment] {headline}".strip()
+
         post = SocialMediaPost.objects.create(
             organization=org,
             platform=platform_value,
             page_name=page_name,
-            headline=parsed_article.title or "",
+            headline=headline,
             summary=parsed_article.summary or "",
             url=url[:2000],
             date_published=date_published,

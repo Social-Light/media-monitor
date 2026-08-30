@@ -48,6 +48,7 @@ PLATFORM_CHOICES = [
     ("LinkedIn", "LinkedIn"),
     ("YouTube", "YouTube"),
     ("TikTok", "TikTok"),
+    ("Facebook Group", "Facebook Group"),
     ("Other", "Other"),
 ]
 
@@ -187,6 +188,12 @@ class CompetitorArticle(models.Model):
     matched_keywords = models.CharField(max_length=300, blank=True)
     sentiment_score = models.FloatField(default=0)
     sentiment = models.CharField(max_length=20, choices=SENTIMENT_CHOICES, default="neutral")
+    # Same drift class as is_archived below: platform migration 0020
+    # (2026-08-29, "Contextual per-mention sentiment analysis via Groq") added
+    # this NOT NULL column to every article/mention model but this mirror was
+    # never updated — every bridge insert was failing with a not-null
+    # violation, silently, until this was added back.
+    sentiment_rationale = models.TextField(blank=True, default="")
     reach = models.IntegerField(default=0)
     cpm = models.FloatField(default=0)
     ave = models.DecimalField(max_digits=14, decimal_places=2, default=0)
@@ -219,6 +226,12 @@ class OnlineArticle(models.Model):
     date_published = models.DateField()
     country = models.CharField(max_length=100, blank=True)
     sentiment = models.CharField(max_length=20, choices=SENTIMENT_CHOICES, default="neutral")
+    # Same drift class as is_archived below: platform migration 0020
+    # (2026-08-29, "Contextual per-mention sentiment analysis via Groq") added
+    # this NOT NULL column to every article/mention model but this mirror was
+    # never updated — every bridge insert was failing with a not-null
+    # violation, silently, until this was added back.
+    sentiment_rationale = models.TextField(blank=True, default="")
     ave = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     coverage = models.CharField(
         max_length=50, choices=COVERAGE_CHOICES, blank=True, default="Not Set"
@@ -257,6 +270,12 @@ class SocialMediaPost(models.Model):
     date_published = models.DateField()
     country = models.CharField(max_length=100, blank=True)
     sentiment = models.CharField(max_length=20, choices=SENTIMENT_CHOICES, default="neutral")
+    # Same drift class as is_archived below: platform migration 0020
+    # (2026-08-29, "Contextual per-mention sentiment analysis via Groq") added
+    # this NOT NULL column to every article/mention model but this mirror was
+    # never updated — every bridge insert was failing with a not-null
+    # violation, silently, until this was added back.
+    sentiment_rationale = models.TextField(blank=True, default="")
     ave = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     rank = models.FloatField(default=0)
     reach = models.IntegerField(default=0)
