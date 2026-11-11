@@ -79,11 +79,41 @@ def _is_current_month(dt) -> bool:
     return (dt.year, dt.month) == (now.year, now.month)
 
 
-def is_news_article(parsed_article) -> bool:
+def _passes_date_gate(dt, date_range) -> bool:
+    """
+    True if dt clears the recency requirement.
+
+    date_range is None (the default, every live-crawl call site): unchanged
+    behaviour — require a real date in the current calendar month.
+
+    date_range is (start, end) (passed only by backfill_org, which is
+    explicitly searching a historical window): accept a date inside
+    [start, end], OR no date at all. Many legitimate historical pages
+    (government press releases, older CMS templates) don't carry a
+    machine-parseable publish date — backfill_org's own within_range()
+    already keeps undated *discovery* hits for this reason; this mirrors
+    that same call at the bridge-capture step instead of silently
+    contradicting it.
+    """
+    if date_range is None:
+        return _is_current_month(dt)
+    if dt is None:
+        return True
+    d = dt.date() if hasattr(dt, "date") else dt
+    start, end = date_range
+    return start <= d <= end
+
+
+def is_news_article(parsed_article, date_range=None) -> bool:
     """
     Return True if this parsed page should be treated as news/editorial coverage
     and pushed to the platform. Never raises — on any unexpected error it returns
     False (fail closed: better to skip a borderline page than flood the platform).
+
+    date_range: optional (start_date, end_date) — see _passes_date_gate. Leave
+    None for live/scheduled crawls (current-month-only, unchanged). Pass the
+    requested window from a historical backfill so genuinely old (or undated)
+    coverage isn't rejected by a gate designed for fresh news.
     """
     try:
         url = parsed_article.url or ""
@@ -99,9 +129,12 @@ def is_news_article(parsed_article) -> bool:
             logger.debug("news_filter: skip (product/utility path) %s", url)
             return False
 
-        # 2. Require a real publication date in the current calendar month.
-        if not _is_current_month(parsed_article.published_at):
-            logger.debug("news_filter: skip (no current-month date) %s", url)
+        # 2. Require a real publication date in the current calendar month —
+        #    or, for a backfill's explicit date_range, a date inside that
+        #    window (or no date at all).
+        if not _passes_date_gate(parsed_article.published_at, date_range):
+            logger.debug("news_filter: skip (fails date gate, date_range=%s) %s",
+                         date_range, url)
             return False
 
         # 3. Editorial signal: a news/blog/press path OR a substantial body.

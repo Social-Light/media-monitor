@@ -116,6 +116,7 @@ class Keyword(models.Model):
     )
     keyword = models.CharField(max_length=200)
     category = models.CharField(max_length=100, default="brand")
+    is_acronym = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -238,6 +239,15 @@ class OnlineArticle(models.Model):
     )
     reach = models.IntegerField(default=0)
     relevancy = models.FloatField(default=0)
+    # Same drift class as sentiment_rationale/is_archived above: platform
+    # migration 2026-09-18 ("Relevancy AI disambiguation pass" — monitor/
+    # relevancy_ai.py) added these two NOT NULL/no-default columns to every
+    # article/mention model but this mirror was never updated. Confirmed
+    # live 2026-09-18 — every online-article bridge insert was failing with
+    # a not-null violation on relevancy_ai_rationale, silently swallowed by
+    # the calling ingest code's try/except, since that migration shipped.
+    relevancy_ai_relevant = models.BooleanField(null=True, blank=True, default=None)
+    relevancy_ai_rationale = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     # Platform added this NOT NULL column after this mirror model was written
     # (managed=False, so Django never auto-detected the drift) — every bridge
@@ -268,6 +278,13 @@ class SocialMediaPost(models.Model):
     summary = models.TextField(blank=True)
     url = models.URLField(blank=True, max_length=2000)
     date_published = models.DateField()
+    # Same drift class as sentiment_rationale below: platform migration 0022
+    # (2026-09-01, added alongside the AI date-correction pass — monitor/
+    # date_ai.py on the platform side) added this NOT NULL column but this
+    # mirror wasn't updated proactively for it — added here at the same time
+    # as the platform migration, this time, instead of after a silent
+    # not-null violation like the sentiment_rationale/is_archived ones below.
+    date_correction_note = models.TextField(blank=True, default="")
     country = models.CharField(max_length=100, blank=True)
     sentiment = models.CharField(max_length=20, choices=SENTIMENT_CHOICES, default="neutral")
     # Same drift class as is_archived below: platform migration 0020
@@ -280,6 +297,15 @@ class SocialMediaPost(models.Model):
     rank = models.FloatField(default=0)
     reach = models.IntegerField(default=0)
     relevancy = models.FloatField(default=0)
+    # Same drift class as sentiment_rationale/is_archived above: platform
+    # migration 2026-09-18 ("Relevancy AI disambiguation pass" — monitor/
+    # relevancy_ai.py) added these two NOT NULL/no-default columns to every
+    # article/mention model but this mirror was never updated. Confirmed
+    # live 2026-09-18 — every social-post bridge insert was failing with a
+    # not-null violation on relevancy_ai_rationale, silently swallowed by
+    # fetcher/social_ingest.py's try/except, since that migration shipped.
+    relevancy_ai_relevant = models.BooleanField(null=True, blank=True, default=None)
+    relevancy_ai_rationale = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     # Same drift this mirror's siblings (CompetitorArticle, OnlineArticle)
     # already got fixed for: the platform added this NOT NULL column after

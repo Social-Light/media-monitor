@@ -23,12 +23,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt /app/
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
-# Optional: install the Playwright Chromium browser + its OS libs at build time.
-# Only needed for seeds with use_playwright=True. Set --build-arg WITH_PLAYWRIGHT=1
-# to include it (adds ~400MB). Default off to keep the image lean; entrypoint.sh
-# will also attempt `playwright install chromium` at runtime as a fallback.
-ARG WITH_PLAYWRIGHT=0
-RUN if [ "$WITH_PLAYWRIGHT" = "1" ]; then python -m playwright install --with-deps chromium; fi
+# Install the Playwright Chromium browser + its OS libs at build time (adds
+# ~400MB). No longer optional — two features depend on it now: use_playwright
+# seeds (JS-heavy site rendering) and discovery/services/x_scraper.py (the
+# self-hosted X monitor). --with-deps is what pulls in the apt packages
+# Chromium needs (libglib2.0-0 et al.); entrypoint.sh's runtime
+# `playwright install chromium` fallback only fetches the browser binary, NOT
+# these OS libs, so without this build step Chromium launches and immediately
+# crashes with "error while loading shared libraries" — confirmed 2026-08-17.
+RUN python -m playwright install --with-deps chromium
 
 COPY . /app/
 RUN chmod +x entrypoint.sh

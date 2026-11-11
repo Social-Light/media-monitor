@@ -35,7 +35,9 @@ fi
 echo "[entrypoint] Ensuring NLTK VADER lexicon…"
 python -c "import nltk; nltk.download('vader_lexicon', quiet=True)" || true
 
-echo "[entrypoint] Ensuring Playwright Chromium (only needed for JS-heavy seeds)…"
+echo "[entrypoint] Ensuring Playwright Chromium (JS-heavy seeds + the X scraper)…"
+# Browser binary only — the OS libs it needs (libglib2.0-0 et al.) come from
+# `--with-deps` in the Dockerfile at build time, not from here.
 python -m playwright install chromium || true
 
 echo "[entrypoint] Setup complete. Exec: $*"

@@ -16,15 +16,25 @@ Supported providers:
   • Tavily (news topic)   — requires TAVILY_API_KEY. Free tier: 1,000
     credits/month, renews monthly, no card required — the only provider here
     with an ongoing free allowance rather than a one-time trial.
+  • SearXNG                — requires SEARXNG_URL, pointing at a self-hosted
+    instance (no API key — it's your own infra, not a vendor). Free/unlimited
+    at the provider level; the real cost is running and maintaining the
+    instance, and its results are only as good as the upstream engines it
+    federates and how aggressively they block/rate-limit its IP. Like Google
+    CSE, it does not reliably return publish dates.
 
 All adapters return the same dict shape as every other service,
 so the caller (run_discovery) is provider-agnostic.
 
 API key setup:
-  Bing:   retired — see note above, do not sign up
-  Google: https://programmablesearchengine.google.com  (free: 100 req/day)
-  Serper: https://serper.dev
-  Tavily: https://tavily.com  (free: 1,000 credits/month, no card)
+  Bing:    retired — see note above, do not sign up
+  Google:  https://programmablesearchengine.google.com  (free: 100 req/day)
+  Serper:  https://serper.dev
+  Tavily:  https://tavily.com  (free: 1,000 credits/month, no card)
+  SearXNG: self-hosted — see docker-compose service on the server, set
+           SEARXNG_URL to its base URL (e.g. http://searxng:8080). The
+           instance's settings.yml must enable `search: formats: [json]` —
+           the JSON API is disabled by default on a fresh SearXNG image.
 """
 import logging
 import re
@@ -83,6 +93,47 @@ def _parse_serper_date(raw: str | None):
         # assume UTC rather than leaving Django to warn/mishandle a naive dt.
         parsed = timezone.make_aware(parsed, dt_timezone.utc)
     return parsed
+
+
+# A Facebook post's own byline carries its age as a compact standalone token
+# ("2d", "5h", "3w") on its own line, usually followed by a middle-dot
+# separator — e.g. Tavily's content for a Facebook result commonly reads
+# "Some Page\n\n2d  ·\n\nActual post text...". Neither Tavily nor SearXNG
+# return a real published_date for most Facebook results (confirmed against
+# live results — see discovery/tests_search_api.py), so without this, every
+# such result silently gets today's date at the platform bridge layer
+# (fetcher/bridge.py's "unknown -> today" fallback) — wrong by however many
+# days/hours old the post actually was. Matching only a whole line that IS
+# just this token (optionally trailed by "· more text") keeps this from ever
+# firing on an unrelated number elsewhere in the post body.
+_SOCIAL_RELATIVE_LINE_RE = re.compile(
+    r"^\s*(\d{1,3})\s*(mo|[mhdwy])\s*(?:[·•].*)?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SOCIAL_RELATIVE_UNITS = {
+    "m": "minutes", "h": "hours", "d": "days", "w": "weeks", "mo": "months", "y": "years",
+}
+
+
+def _parse_social_relative_date(text: str | None):
+    """
+    Best-effort fallback for social-post content carrying an inline compact
+    relative timestamp instead of a structured published_date field. Returns
+    None (never raises) if the pattern isn't present — callers fall back
+    further (ultimately to "today", same as before this existed), so this
+    can only make dates more accurate, never less.
+    """
+    if not text:
+        return None
+    match = _SOCIAL_RELATIVE_LINE_RE.search(text)
+    if not match:
+        return None
+    amount, unit = int(match.group(1)), _SOCIAL_RELATIVE_UNITS[match.group(2).lower()]
+    if unit == "months":
+        return timezone.now() - timedelta(days=30 * amount)
+    if unit == "years":
+        return timezone.now() - timedelta(days=365 * amount)
+    return timezone.now() - timedelta(**{unit: amount})
 
 
 def _article_dict(url: str, title: str, snippet: str, published_at) -> dict:
@@ -361,17 +412,14 @@ def search_tavily(query: str, count: int = 20, days: int = 7, topic: str = "news
                          posts other sites link to, not full page timelines.
 
     Returns:
-        List of article dicts. Empty list if the API key is not configured
-        or the request fails.
+        List of article dicts. Empty list if no API key is configured or
+        every configured key's request fails.
     """
-    api_key = settings.CRAWLER.get("TAVILY_API_KEY", "")
-    if not api_key:
+    api_keys = [k for k in (settings.CRAWLER.get("TAVILY_API_KEY", ""),
+                             settings.CRAWLER.get("TAVILY_API_KEY_2", "")) if k]
+    if not api_keys:
         logger.warning("TAVILY_API_KEY not set — skipping Tavily search for '%s'", query)
         return []
-
-    session = get_session()
-    session.headers["Authorization"] = f"Bearer {api_key}"
-    session.headers["Content-Type"] = "application/json"
 
     payload = {
         "query":        query,
@@ -385,7 +433,23 @@ def search_tavily(query: str, count: int = 20, days: int = 7, topic: str = "news
 
     logger.info("Tavily %s search: '%s' (count=%d, days=%d, include_domains=%s)",
                 topic, query, count, days, include_domains or "-")
-    response = safe_post(TAVILY_ENDPOINT, session=session, json=payload)
+
+    # Try each configured key in order, falling back to the next on ANY
+    # failure (in practice: HTTP 432 "exceeds your plan's set usage limit"
+    # once a key's credits run out, but a revoked/network-flaky key degrades
+    # the same way — no need to special-case the status code). Only the
+    # last key's failure is worth losing a request to; earlier ones just
+    # move on to the next key.
+    response = None
+    for i, api_key in enumerate(api_keys):
+        session = get_session()
+        session.headers["Authorization"] = f"Bearer {api_key}"
+        session.headers["Content-Type"] = "application/json"
+        response = safe_post(TAVILY_ENDPOINT, session=session, json=payload)
+        if response is not None:
+            break
+        if i < len(api_keys) - 1:
+            logger.warning("Tavily request failed on key #%d — retrying with next configured key", i + 1)
     if response is None:
         return []
 
@@ -395,14 +459,94 @@ def search_tavily(query: str, count: int = 20, days: int = 7, topic: str = "news
         if not url:
             continue
         url = _resolve_tavily_url(url, session)
+        content = item.get("content", "")
+        # published_date is reliably empty for Facebook results (see
+        # _parse_social_relative_date's docstring) — fall back to a relative
+        # timestamp embedded in the content itself before giving up.
+        published_at = _parse_iso_date(item.get("published_date")) or _parse_social_relative_date(content)
         results.append(_article_dict(
             url=url,
             title=item.get("title", ""),
-            snippet=item.get("content", ""),
-            published_at=_parse_iso_date(item.get("published_date")),
+            snippet=content,
+            published_at=published_at,
         ))
 
     logger.info("Tavily returned %d articles for '%s'", len(results), query)
+    return results
+
+
+# ── SearXNG ────────────────────────────────────────────────────────────────────
+
+def search_searxng(query: str, count: int = 20, time_range: str | None = "month",
+                    categories: str = "news", base_url: str = "") -> list[dict]:
+    """
+    Query a self-hosted SearXNG instance's JSON search API.
+
+    Unlike every other provider here, SearXNG isn't a vendor — it's a
+    metasearch engine you run yourself, federating results from whichever
+    upstream engines (Google, Bing, DuckDuckGo, Brave, ...) its instance is
+    configured to use. No API key; instead it needs a reachable base URL.
+
+    Requires the instance's settings.yml to have `search: formats: [json]` —
+    SearXNG ships with the JSON API disabled by default (abuse prevention),
+    so a fresh instance will 403 on this until that's set.
+
+    Args:
+        query:      Search string.
+        count:      Max results to return (SearXNG returns everything the
+                    federated engines gave it for the page; this just
+                    truncates client-side — there's no page-size param).
+        time_range: SearXNG's freshness filter: "day" | "week" | "month" |
+                    "year", or None to disable. Defaults to "month" for the
+                    same reason Serper defaults tbs to "qdr:m" — the bridge's
+                    is_news_article() gate only accepts current-calendar-month
+                    publish dates, so older results mostly get filtered out
+                    downstream anyway.
+        categories: SearXNG category string. "news" restricts to engines
+                    tagged as news sources; "general" widens to everything
+                    (mirrors search_tavily's topic="general" use for
+                    non-news domains like Facebook).
+        base_url:   Instance base URL, e.g. "http://searxng:8080". Falls back
+                    to settings.CRAWLER["SEARXNG_URL"].
+
+    Returns:
+        List of article dicts. Empty list if no instance URL is configured
+        or the request fails. published_at is usually None — SearXNG only
+        surfaces a publish date when the upstream engine result carried one,
+        which most don't.
+    """
+    url = base_url or settings.CRAWLER.get("SEARXNG_URL", "")
+    if not url:
+        logger.warning("SEARXNG_URL not set — skipping SearXNG search for '%s'", query)
+        return []
+
+    params = {
+        "q":         query,
+        "format":    "json",
+        "categories": categories,
+    }
+    if time_range:
+        params["time_range"] = time_range
+
+    endpoint = url.rstrip("/") + "/search"
+    logger.info("SearXNG search: '%s' (categories=%s, time_range=%s)", query, categories, time_range)
+    response = safe_get(endpoint, params=params)
+    if response is None:
+        return []
+
+    results = []
+    for item in response.json().get("results", [])[:count]:
+        result_url = item.get("url", "")
+        if not result_url:
+            continue
+        results.append(_article_dict(
+            url=result_url,
+            title=item.get("title", ""),
+            snippet=item.get("content", ""),
+            published_at=_parse_iso_date(item.get("publishedDate")),
+        ))
+
+    logger.info("SearXNG returned %d articles for '%s'", len(results), query)
     return results
 
 
@@ -414,7 +558,7 @@ def search(query: str, provider: str = "bing", **kwargs) -> list[dict]:
 
     Args:
         query:    The search string.
-        provider: "bing" | "google" | "serper" | "tavily"
+        provider: "bing" | "google" | "serper" | "tavily" | "searxng"
         **kwargs: Forwarded to the underlying adapter.
 
     Raises:
@@ -428,5 +572,9 @@ def search(query: str, provider: str = "bing", **kwargs) -> list[dict]:
         return search_serper(query, **kwargs)
     elif provider == "tavily":
         return search_tavily(query, **kwargs)
+    elif provider == "searxng":
+        return search_searxng(query, **kwargs)
     else:
-        raise ValueError(f"Unknown search provider '{provider}'. Use 'bing', 'google', 'serper', or 'tavily'.")
+        raise ValueError(
+            f"Unknown search provider '{provider}'. Use 'bing', 'google', 'serper', 'tavily', or 'searxng'."
+        )

@@ -55,22 +55,36 @@ from core.utils import get_session
 logger = logging.getLogger(__name__)
 
 APIFY_RUN_SYNC_URL = "https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items"
+# Saved Apify "Task" equivalent of the above — see settings CRAWLER["APIFY_TASKS"]
+# and _run_task()'s docstring for how this differs from running the bare Actor.
+APIFY_TASK_RUN_SYNC_URL = "https://api.apify.com/v2/actor-tasks/{task_id}/run-sync-get-dataset-items"
 
 # Hostname recorded as the article's source_domain per platform. Drives both
 # attribution and the platform-side "source" column.
 PLATFORM_DOMAINS = {
-    "x":         "x.com",
-    "facebook":  "facebook.com",
-    "instagram": "instagram.com",
-    "linkedin":  "linkedin.com",
+    "x":              "x.com",
+    "facebook":       "facebook.com",
+    "instagram":      "instagram.com",
+    "linkedin":       "linkedin.com",
+    # Public Facebook Groups — community discussion/commentary, distinct from
+    # a Page's own posts. Not an Apify-fetched platform here (no Apify Actor
+    # runs for this — see discovery/services/crawlee_facebook_group.py and
+    # discovery/tasks.py's _search_result_to_social_post for the two ways a
+    # "facebook_group" post actually gets produced); kept here anyway since
+    # fetcher/social_ingest.py's source_domain lookup and PLATFORM_LABELS
+    # below are shared, platform-keyed, adapter-agnostic tables. Same domain
+    # as "facebook" — the platform value, not the source_domain, is what
+    # distinguishes it downstream (see fetcher/bridge.py's PLATFORM_VALUE_MAP).
+    "facebook_group": "facebook.com",
 }
 
 # Human labels used when synthesising a headline for a post with no text.
 PLATFORM_LABELS = {
-    "x":         "X",
-    "facebook":  "Facebook",
-    "instagram": "Instagram",
-    "linkedin":  "LinkedIn",
+    "x":              "X",
+    "facebook":       "Facebook",
+    "instagram":      "Instagram",
+    "linkedin":       "LinkedIn",
+    "facebook_group": "Facebook Group",
 }
 
 # Candidate keys per field, in priority order. The first key present and
@@ -296,8 +310,47 @@ def _run_actor(actor: str, payload: dict, token: str, timeout: int) -> list[dict
     return data
 
 
+def _run_task(task_id: str, payload: dict, token: str, timeout: int) -> list[dict]:
+    """
+    POST to a saved Apify Task's run-sync-get-dataset-items endpoint and
+    return the dataset items. Returns [] on any error (never raises).
+
+    Unlike _run_actor(), Apify merges this payload into the Task's own
+    saved input rather than replacing it outright — a field we set here
+    (search terms, item limit) overrides the Task's value for that field,
+    but anything configured in the Apify console and left untouched here
+    (proxy config, cookies, extra actor-specific options) survives. That's
+    the whole point of pointing a platform at a Task instead of the bare
+    Actor.
+
+    Task ids follow the same "username/task-name" convention as Actor ids
+    (a bare numeric/opaque task ID also works); the REST API path form uses
+    "~" the same way _run_actor() does.
+    """
+    url = APIFY_TASK_RUN_SYNC_URL.format(task_id=task_id.replace("/", "~"))
+    session = get_session()
+    try:
+        response = session.post(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            json=payload,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        data = response.json()
+    except Exception as exc:  # network, HTTP, or JSON decode
+        logger.warning("Apify run failed for task '%s': %s", task_id, exc)
+        return []
+
+    if not isinstance(data, list):
+        logger.warning("Apify task '%s' returned non-list payload (%s)", task_id, type(data).__name__)
+        return []
+    return data
+
+
 def fetch_mentions(platform: str, terms, *, max_items: int | None = None,
-                   token: str | None = None, actor_input: dict | None = None) -> list[dict]:
+                   token: str | None = None, actor_input: dict | None = None,
+                   task_id: str | None = None) -> list[dict]:
     """
     Fetch recent posts mentioning `terms` from one social platform via Apify.
 
@@ -305,27 +358,44 @@ def fetch_mentions(platform: str, terms, *, max_items: int | None = None,
         platform:    "x" | "facebook" | "instagram" | "linkedin".
         terms:       Keyword string or list of keyword strings to search for.
         max_items:   Cap on posts to fetch. Defaults to settings APIFY_MAX_ITEMS.
-        token:       Apify API token. Defaults to settings APIFY_API_TOKEN.
-        actor_input: Optional dict merged onto the default Actor input body,
+        token:       Apify API token. Defaults to the platform's entry in
+                     settings CRAWLER["APIFY_TOKENS"] (lets separate Apify
+                     accounts run separate platforms), falling back to the
+                     shared settings APIFY_API_TOKEN if that entry is blank.
+        actor_input: Optional dict merged onto the default Actor/Task input body,
                      for per-seed tuning or supporting a non-default Actor.
+        task_id:     Apify Task id/name to run instead of the bare Actor.
+                     Defaults to the platform's entry in settings
+                     CRAWLER["APIFY_TASKS"]; leave unset to run the Actor.
+
+    A Task (explicit or from APIFY_TASKS) is run instead of the bare Actor in
+    APIFY_ACTORS — see _run_task()'s docstring for how a Task's console-
+    configured input (proxy, cookies, extra fields) survives alongside our
+    dynamic terms/limits. Task takes priority over Actor when both apply.
 
     Returns:
         List of normalised social post dicts. Empty list if the token is unset,
-        the platform is unknown, or the Actor run fails.
+        the platform is unknown, or the Actor/Task run fails.
     """
     platform = (platform or "").lower().strip()
     if isinstance(terms, str):
         terms = [terms]
     terms = [t.strip() for t in (terms or []) if t and t.strip()]
 
-    token = token or settings.CRAWLER.get("APIFY_API_TOKEN", "")
+    token = (
+        token
+        or settings.CRAWLER.get("APIFY_TOKENS", {}).get(platform)
+        or settings.CRAWLER.get("APIFY_API_TOKEN", "")
+    )
     if not token:
-        logger.warning("APIFY_API_TOKEN not set — skipping social discovery for %s", platform)
+        logger.warning("No Apify token configured for '%s' (APIFY_TOKENS or "
+                        "APIFY_API_TOKEN) — skipping social discovery", platform)
         return []
 
+    task_id = task_id or settings.CRAWLER.get("APIFY_TASKS", {}).get(platform)
     actor = settings.CRAWLER.get("APIFY_ACTORS", {}).get(platform)
-    if not actor:
-        logger.warning("No Apify actor configured for platform '%s' — skipping", platform)
+    if not task_id and not actor:
+        logger.warning("No Apify task or actor configured for platform '%s' — skipping", platform)
         return []
 
     # URL-driven actors (Facebook page posts, Instagram direct profile/hashtag
@@ -344,8 +414,12 @@ def fetch_mentions(platform: str, terms, *, max_items: int | None = None,
     if actor_input:
         payload.update(actor_input)
 
-    logger.info("Apify %s search via '%s': terms=%s max=%d", platform, actor, terms, max_items)
-    items = _run_actor(actor, payload, token, timeout)
+    if task_id:
+        logger.info("Apify %s search via task '%s': terms=%s max=%d", platform, task_id, terms, max_items)
+        items = _run_task(task_id, payload, token, timeout)
+    else:
+        logger.info("Apify %s search via '%s': terms=%s max=%d", platform, actor, terms, max_items)
+        items = _run_actor(actor, payload, token, timeout)
 
     results = []
     for raw in items:
@@ -355,3 +429,4 @@ def fetch_mentions(platform: str, terms, *, max_items: int | None = None,
 
     logger.info("Apify %s returned %d usable post(s) for %s", platform, len(results), terms)
     return results
+

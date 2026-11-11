@@ -13,14 +13,19 @@ Run this once after every fresh database setup, or whenever you
 want to reset the schedule back to defaults.
  
 Tasks registered:
-    discovery.run_all_seeds       every 5 minutes
-    fetcher.fetch_pending_urls    every 2 minutes
+    discovery.run_all_seeds              every 5 minutes
+    fetcher.fetch_pending_urls           every 2 minutes
+    discovery.refine_geo_context_queries every 7 days (apply=True)
 """
+import json
+
 from django.core.management.base import BaseCommand
- 
- 
+
+
 # ── Schedule definitions ──────────────────────────────────────────────────────
-# Each entry: (task_name, human_name, every_N, period, description)
+# Each entry: (task_name, human_name, every_N, period, description, kwargs)
+# kwargs is None for "no arguments" or a dict to pass through as the
+# PeriodicTask's JSON-encoded kwargs.
 SCHEDULES = [
     (
         "discovery.run_all_seeds",
@@ -28,6 +33,7 @@ SCHEDULES = [
         5,
         "minutes",
         "Scans all active SeedSources and dispatches discovery tasks for any that are due.",
+        None,
     ),
     (
         "fetcher.fetch_pending_urls",
@@ -35,6 +41,21 @@ SCHEDULES = [
         2,
         "minutes",
         "Picks up PENDING DiscoveredURLs and dispatches fetch+parse tasks for each.",
+        None,
+    ),
+    (
+        "discovery.refine_geo_context_queries",
+        "Discovery — refine geo-context search queries",
+        7,
+        "days",
+        "For every org with an existing geo-context seed, asks the geo-context planner "
+        "(SearXNG search + Claude Haiku reasoning) for refreshed geopolitical/regional "
+        "queries and creates any new SeedSources proposed. apply=True — this is the one "
+        "task in this schedule that writes new seeds, not just a dry-run report. Note: a "
+        "brand-new org needs one manual bootstrap run with an explicit org_name before "
+        "this periodic task picks it up automatically — see discovery/tasks.py's "
+        "refine_geo_context_queries docstring.",
+        {"apply": True},
     ),
 ]
  
@@ -66,7 +87,7 @@ class Command(BaseCommand):
         created_count = 0
         updated_count = 0
  
-        for task_name, human_name, every, period, description in SCHEDULES:
+        for task_name, human_name, every, period, description, task_kwargs in SCHEDULES:
             # ── Get or create the interval ─────────────────────────────────
             period_choice = {
                 "minutes": IntervalSchedule.MINUTES,
@@ -88,6 +109,7 @@ class Command(BaseCommand):
                     "interval":    schedule,
                     "enabled":     enabled,
                     "description": description,
+                    "kwargs":      json.dumps(task_kwargs) if task_kwargs else "{}",
                 },
             )
  

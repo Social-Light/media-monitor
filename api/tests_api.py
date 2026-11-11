@@ -8,11 +8,8 @@ Tests for the REST API endpoints:
   GET        /api/discovered-urls/{id}/
   GET        /api/articles/
   GET        /api/articles/{id}/
-  GET        /api/articles/search/
   GET/POST   /api/extraction-rules/
   GET/PUT/PATCH/DELETE /api/extraction-rules/{id}/
-
-All Elasticsearch calls are patched — no real ES cluster needed.
 """
 from unittest.mock import patch
 
@@ -336,96 +333,6 @@ class ParsedArticleDetailTests(APITestCase):
     def test_delete_not_allowed(self):
         response = self.client.delete(f"/api/articles/{self.article.pk}/")
         self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
-
-
-# ── Article search ─────────────────────────────────────────────────────────────
-
-FAKE_HIT = {
-    "_id": "42",
-    "_score": 1.5,
-    "_source": {
-        "title": "Gold Mining Report",
-        "body_text": "Gold prices rose.",
-        "summary": "",
-        "author": "",
-        "source_domain": "mining.com",
-        "language": "en",
-        "published_at": None,
-        "tags": [],
-        "sentiment": "positive",
-        "url": "https://mining.com/report",
-        "is_duplicate": False,
-        "created_at": "2025-01-01T00:00:00",
-    },
-}
-
-
-class ArticleSearchTests(APITestCase):
-    def _search(self, **params):
-        return self.client.get("/api/articles/search/", params)
-
-    @patch("api.views.search_articles", return_value=[FAKE_HIT])
-    def test_search_returns_results(self, mock_sa):
-        response = self._search(q="gold")
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data["count"], 1)
-        self.assertEqual(response.data["results"][0]["title"], "Gold Mining Report")
-
-    @patch("api.views.search_articles", return_value=[FAKE_HIT])
-    def test_search_passes_query_to_es(self, mock_sa):
-        self._search(q="gold mining")
-        mock_sa.assert_called_once()
-        args, kwargs = mock_sa.call_args
-        self.assertEqual(args[0], "gold mining")
-
-    @patch("api.views.search_articles", return_value=[])
-    def test_search_passes_optional_filters(self, mock_sa):
-        self._search(q="test", source_domain="mining.com", language="en", sentiment="positive")
-        _, kwargs = mock_sa.call_args
-        self.assertEqual(kwargs["source_domain"], "mining.com")
-        self.assertEqual(kwargs["language"], "en")
-        self.assertEqual(kwargs["sentiment"], "positive")
-
-    @patch("api.views.search_articles", return_value=[])
-    def test_search_empty_query_passes_empty_string(self, mock_sa):
-        self._search()
-        args, _ = mock_sa.call_args
-        self.assertEqual(args[0], "")
-
-    @patch("api.views.search_articles", return_value=[])
-    def test_search_passes_from_and_size(self, mock_sa):
-        self._search(q="x", **{"from_": 20, "size": 5})
-        _, kwargs = mock_sa.call_args
-        self.assertEqual(kwargs["from_"], 20)
-        self.assertEqual(kwargs["size"], 5)
-
-    @patch("api.views.search_articles", return_value=[])
-    def test_search_size_capped_at_100(self, mock_sa):
-        self._search(q="x", size=9999)
-        _, kwargs = mock_sa.call_args
-        self.assertLessEqual(kwargs["size"], 100)
-
-    @patch("api.views.search_articles", return_value=[])
-    def test_search_bad_size_defaults_gracefully(self, mock_sa):
-        response = self._search(q="x", size="notanumber")
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        _, kwargs = mock_sa.call_args
-        self.assertEqual(kwargs["size"], 10)
-
-    @patch("api.views.search_articles", return_value=[FAKE_HIT])
-    def test_search_result_includes_id_and_score(self, mock_sa):
-        response = self._search(q="gold")
-        result = response.data["results"][0]
-        self.assertIn("id", result)
-        self.assertIn("score", result)
-        self.assertEqual(result["id"], "42")
-        self.assertAlmostEqual(result["score"], 1.5)
-
-    @patch("api.views.search_articles", return_value=[])
-    def test_search_returns_empty_list_when_no_hits(self, mock_sa):
-        response = self._search(q="nomatch")
-        self.assertEqual(response.data["count"], 0)
-        self.assertEqual(response.data["results"], [])
 
 
 # ── ExtractionRule ────────────────────────────────────────────────────────────

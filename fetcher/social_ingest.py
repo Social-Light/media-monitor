@@ -23,6 +23,14 @@ through is_news_article() (to drop corporate product pages), but a social post
 that already matched a tracked keyword *is* the mention we want — so it is pushed
 to the platform unconditionally.
 
+One further step past what parse_page() does: for a seed configured as an
+outlet's own social page (meta["reconcile_source"], see
+discovery/services/source_reconciler.py), the post is also checked against
+that outlet's own website — if the full article is found there, it's pulled
+into the crawler through the normal fetch/parse pipeline and cross-linked to
+this post, so a Facebook teaser for e.g. a Mmegi story ends up backed by the
+full Mmegi article, not just the caption.
+
 Idempotency: each post's permalink is hashed into DiscoveredURL.url_hash (unique),
 so re-running a social seed never re-ingests a post already seen.
 
@@ -33,16 +41,14 @@ ingest_social_post(seed, post) -> ParsedArticle | None
 import logging
 
 from core.models import URLStatusChoices
+from core.utils import strip_nul
 from discovery.models import DiscoveredURL
 from fetcher.models import FetchedPage, ParsedArticle
 from fetcher.dedup import check_and_mark_duplicate
 from fetcher.nlp import run_nlp
-from fetcher.search import index_article
-from alerts.matching import check_alerts
-from alerts.notifications import dispatch_notifications
-from matching.matcher import match_article
 from fetcher.bridge import push_social_to_platform
 from discovery.services.apify import PLATFORM_DOMAINS
+from discovery.services.source_reconciler import reconcile_social_post
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +73,14 @@ def _build_signals(post: dict) -> dict:
         signals["engagement"] = post["engagement"]
     if post.get("followers"):
         signals["followers"] = post["followers"]
+    # Facebook Group commentary: a comment carries which group post it was
+    # left under, so the platform side can trace it back — see
+    # fetcher/bridge.py's push_social_to_platform for how is_comment affects
+    # the headline it writes.
+    if post.get("is_comment"):
+        signals["is_comment"] = True
+    if post.get("parent_url"):
+        signals["parent_url"] = post["parent_url"]
     return signals
 
 
@@ -99,7 +113,7 @@ def ingest_social_post(seed, post: dict) -> ParsedArticle | None:
 
         platform = post.get("platform", "")
         source_domain = PLATFORM_DOMAINS.get(platform, platform)[:255]
-        text = post.get("text", "") or ""
+        text = strip_nul(post.get("text", "") or "")
 
         # A synthesised "fetch" — no network happened, but the pipeline (and the
         # ParsedArticle FK) needs a FetchedPage row, and storing the post text as
@@ -141,34 +155,31 @@ def ingest_social_post(seed, post: dict) -> ParsedArticle | None:
     except Exception as exc:
         logger.warning("Dedup check failed for social post %s: %s", url, exc)
 
-    try:
-        if not parsed_article.is_duplicate:
-            index_article(parsed_article)
-    except Exception as exc:
-        logger.warning("Elasticsearch indexing failed for social post %s: %s", url, exc)
-
-    try:
-        if not parsed_article.is_duplicate:
-            for match in check_alerts(parsed_article):
-                dispatch_notifications(match)
-    except Exception as exc:
-        logger.warning("Alert matching failed for social post %s: %s", url, exc)
-
-    try:
-        if not parsed_article.is_duplicate:
-            match_article(parsed_article)
-    except Exception as exc:
-        logger.warning("Organisation matching failed for social post %s: %s", url, exc)
-
     # Bridge: a keyword-matched social post is already the mention we want, so —
     # unlike news — it is not filtered through is_news_article(). It is written as
     # a SocialMediaPost (the platform's 'Social Media Posts' table), NOT an
     # OnlineArticle.
+    pushed_posts = []
     try:
         if not parsed_article.is_duplicate:
-            push_social_to_platform(parsed_article)
+            pushed_posts = push_social_to_platform(parsed_article)
     except Exception as exc:
         logger.warning("Platform bridge failed for social post %s: %s", url, exc)
+
+    # Best-effort: on an outlet-page seed (meta["reconcile_source"]), go find
+    # the full article this post is teasing on the outlet's own website — see
+    # discovery/services/source_reconciler.py. Gated on pushed_posts (not just
+    # is_duplicate) so this only spends a search+LLM call on a post that
+    # actually matched a tracked organisation — the real relevance gate,
+    # since push_social_to_platform() only creates a SocialMediaPost per org
+    # whose keywords the post matched. A post no org cares about (most of an
+    # outlet's own daily output, on an unfiltered page seed) never reaches
+    # this at all.
+    try:
+        if not parsed_article.is_duplicate and pushed_posts:
+            reconcile_social_post(seed, post, parsed_article)
+    except Exception as exc:
+        logger.warning("Source reconciliation failed for social post %s: %s", url, exc)
 
     logger.info("Ingested %s post: %s", parsed_article.source_domain, url)
     return parsed_article

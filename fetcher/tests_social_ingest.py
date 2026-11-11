@@ -60,13 +60,10 @@ def make_post(**kwargs):
 
 class IngestSocialPostTests(TestCase):
     def setUp(self):
-        # No spaCy/NLTK load, no Elasticsearch connection in tests.
+        # No spaCy/NLTK load in tests.
         nlp = patch("fetcher.social_ingest.run_nlp", return_value={"sentiment": "positive"})
-        idx = patch("fetcher.social_ingest.index_article", return_value=None)
         self.mock_nlp = nlp.start()
-        self.mock_index = idx.start()
         self.addCleanup(nlp.stop)
-        self.addCleanup(idx.stop)
         self.seed = make_social_seed()
 
     # ── Materialisation ─────────────────────────────────────────────────────
@@ -136,13 +133,81 @@ class IngestSocialPostTests(TestCase):
         self.assertIsNotNone(article)
         self.assertEqual(SocialMediaPost.objects.count(), 0)
 
-    def test_indexing_called_for_non_duplicate(self):
-        ingest_social_post(self.seed, make_post())
-        self.mock_index.assert_called_once()
-
     def test_bridge_failure_does_not_abort(self):
         with patch("fetcher.social_ingest.push_social_to_platform", side_effect=Exception("platform down")):
             article = ingest_social_post(self.seed, make_post())
         # Article is still created and returned despite the bridge blowing up.
         self.assertIsNotNone(article)
         self.assertTrue(ParsedArticle.objects.filter(pk=article.pk).exists())
+
+    # ── Source reconciliation gate ────────────────────────────────────────────
+    # reconcile_social_post (discovery/services/source_reconciler.py) is only
+    # worth its search+LLM cost on a post that already matched a tracked
+    # organisation — see push_social_to_platform's return value, the real
+    # relevance gate. These don't need a real Organization row; they just
+    # assert the gate wiring in ingest_social_post itself.
+
+    def test_reconciliation_skipped_when_no_org_matched(self):
+        with patch("fetcher.social_ingest.push_social_to_platform", return_value=[]), \
+             patch("fetcher.social_ingest.reconcile_social_post") as mock_reconcile:
+            ingest_social_post(self.seed, make_post())
+        mock_reconcile.assert_not_called()
+
+    def test_reconciliation_runs_when_org_matched(self):
+        post = make_post()
+        with patch("fetcher.social_ingest.push_social_to_platform", return_value=["a created SocialMediaPost"]), \
+             patch("fetcher.social_ingest.reconcile_social_post") as mock_reconcile:
+            article = ingest_social_post(self.seed, post)
+        mock_reconcile.assert_called_once_with(self.seed, post, article)
+
+    def test_reconciliation_skipped_for_duplicate_post(self):
+        with patch("fetcher.social_ingest.check_and_mark_duplicate") as mock_dedup, \
+             patch("fetcher.social_ingest.push_social_to_platform", return_value=["a created SocialMediaPost"]), \
+             patch("fetcher.social_ingest.reconcile_social_post") as mock_reconcile:
+            mock_dedup.side_effect = lambda a: setattr(a, "is_duplicate", True)
+            ingest_social_post(self.seed, make_post())
+        mock_reconcile.assert_not_called()
+
+
+class IngestGroupCommentTests(TestCase):
+    """A Facebook Group comment ingests through the exact same pipeline as a
+    post — only its extra signals (is_comment/parent_url) and the bridge's
+    "[Comment]" headline prefix distinguish it downstream."""
+
+    def setUp(self):
+        nlp = patch("fetcher.social_ingest.run_nlp", return_value={"sentiment": "neutral"})
+        self.mock_nlp = nlp.start()
+        self.addCleanup(nlp.stop)
+        self.seed = make_social_seed()
+
+    def make_comment(self, **kwargs):
+        return make_post(
+            platform="facebook_group",
+            url="https://facebook.com/groups/1/posts/1?comment_id=9",
+            author="A Member", author_handle="",
+            text="Debswana should invest more in the local community",
+            title="Comment by A Member: Debswana should invest more…",
+            followers=0,
+            is_comment=True,
+            parent_url="https://facebook.com/groups/1/posts/1",
+            **kwargs,
+        )
+
+    def test_signals_carry_comment_metadata(self):
+        article = ingest_social_post(self.seed, self.make_comment())
+        self.assertTrue(article.signals["is_comment"])
+        self.assertEqual(article.signals["parent_url"], "https://facebook.com/groups/1/posts/1")
+        self.assertEqual(article.signals["platform"], "facebook_group")
+
+    def test_non_comment_post_has_no_comment_signals(self):
+        article = ingest_social_post(self.seed, make_post())
+        self.assertNotIn("is_comment", article.signals)
+        self.assertNotIn("parent_url", article.signals)
+
+    def test_bridge_prefixes_comment_headline_and_stores_facebook_group_platform(self):
+        Organization.objects.create(name="Debswana Co", status="active").keywords.create(keyword="Debswana")
+        article = ingest_social_post(self.seed, self.make_comment())
+        post = SocialMediaPost.objects.get(url=article.url)
+        self.assertEqual(post.platform, "Facebook Group")
+        self.assertTrue(post.headline.startswith("[Comment]"))
+        self.assertEqual(post.reach, 0)  # commenters carry no follower count

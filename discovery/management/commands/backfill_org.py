@@ -114,8 +114,20 @@ class Command(BaseCommand):
             ),
         )
         parser.add_argument(
-            "--provider", choices=["google", "bing"], default="google",
-            help="News search provider. google supports absolute date ranges; bing does not (default: google).",
+            "--provider", choices=["bing", "serper", "tavily", "searxng"], default="searxng",
+            help=(
+                "News search provider. 'google' removed from the choices here on "
+                "2026-09-08 — the configured GOOGLE_NEWS_API_KEY/GOOGLE_CSE_ID project "
+                "returns 403 'This project does not have access to Custom Search JSON "
+                "API' on every request (confirmed against the live API, not a quota "
+                "blip), so it never actually returns results despite being the old "
+                "default. It was the only provider with a true absolute date-range API; "
+                "every provider left is client-side filtered against --start/--end after "
+                "the fact (see within_range()), so results outside whatever lookback "
+                "window the provider naturally returns won't be found. searxng is the "
+                "new default since it's what every auto-planned SeedSource in this "
+                "system already runs on (default: searxng)."
+            ),
         )
         parser.add_argument(
             "--platforms", action="append", choices=list(SOCIAL_PLATFORMS), default=None,
@@ -243,9 +255,9 @@ class Command(BaseCommand):
                     continue
                 seen_hashes.add(url_hash)
                 totals["found"] += 1
-                self._ingest_news_url(seed, item, url_hash, options["dry_run"], totals)
+                self._ingest_news_url(seed, item, url_hash, options["dry_run"], totals, date_range=(start, end))
 
-    def _ingest_news_url(self, seed, item, url_hash, dry_run, totals):
+    def _ingest_news_url(self, seed, item, url_hash, dry_run, totals, date_range=None):
         url = item["url"].strip()
         if DiscoveredURL.objects.filter(url_hash=url_hash).exists():
             totals["skipped_existing"] += 1
@@ -261,7 +273,7 @@ class Command(BaseCommand):
             published_at = item.get("published_at"),
             status       = URLStatusChoices.PENDING,
         )
-        result = fetch_and_parse(discovered)
+        result = fetch_and_parse(discovered, date_range=date_range)
         if result.get("status") == "ok":
             totals["new"] += 1
             self.stdout.write(f"  [ok] {result.get('title', '')[:70]}")
@@ -327,7 +339,7 @@ class Command(BaseCommand):
                 seen_hashes.add(url_hash)
                 totals["found"] += 1
                 # Attribute the hit to the real seed it came from, not the backfill seed.
-                self._ingest_news_url(seed, item, url_hash, options["dry_run"], totals)
+                self._ingest_news_url(seed, item, url_hash, options["dry_run"], totals, date_range=(start, end))
 
     # ── Social ─────────────────────────────────────────────────────────────────
 

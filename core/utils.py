@@ -87,6 +87,43 @@ def safe_get(url: str, session: requests.Session | None = None, **kwargs):
     return None
 
 
+def safe_post(url: str, session: requests.Session | None = None, **kwargs):
+    """
+    Perform a POST request and return the Response, or None on any error.
+
+    Same contract as safe_get — never raises, respects
+    settings.CRAWLER["REQUEST_TIMEOUT"] unless overridden. POST isn't in
+    _RETRY_STRATEGY's allowed_methods (retrying a non-idempotent request
+    on a transient error risks double-submission), so this is a single
+    attempt with the same error logging as safe_get.
+
+    Args:
+        url:     The URL to POST to.
+        session: Optional existing session to reuse.
+        **kwargs: Passed through to requests.post / session.post (e.g. json=, headers=).
+
+    Returns:
+        requests.Response on success, None on any error.
+    """
+    _session = session or get_session()
+    timeout  = kwargs.pop("timeout", settings.CRAWLER["REQUEST_TIMEOUT"])
+
+    try:
+        response = _session.post(url, timeout=timeout, **kwargs)
+        response.raise_for_status()
+        return response
+    except requests.HTTPError as exc:
+        logger.warning("HTTP error posting %s: %s", url, exc)
+    except requests.ConnectionError as exc:
+        logger.warning("Connection error posting %s: %s", url, exc)
+    except requests.Timeout:
+        logger.warning("Timeout posting %s (limit: %ss)", url, timeout)
+    except requests.RequestException as exc:
+        logger.warning("Request failed for %s: %s", url, exc)
+
+    return None
+
+
 # ── URL helpers ────────────────────────────────────────────────────────────────
 
 def normalize_url(url: str, base: str = "") -> str:
@@ -155,3 +192,15 @@ def is_valid_url(url: str) -> bool:
         return parsed.scheme in ("http", "https") and bool(parsed.netloc)
     except Exception:
         return False
+
+
+def strip_nul(value: str) -> str:
+    """
+    Remove NUL (0x00) bytes from scraped text before it hits a Postgres text
+    column — Postgres text/varchar cannot store NUL, so any page whose raw
+    HTML or extracted text contains one otherwise fails the INSERT outright.
+    Safe to call on any string; empty/None input passes through untouched.
+    """
+    if not value:
+        return value
+    return value.replace("\x00", "")

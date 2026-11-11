@@ -38,7 +38,8 @@ pip install -r requirements.txt
 
 # 3. One-time asset downloads (also handled by entrypoint.sh)
 python -c "import nltk; nltk.download('vader_lexicon')"
-python -m playwright install chromium          # only if any seed uses Playwright
+python -m playwright install chromium          # needed if any seed uses Playwright
+#   rendering (use_playwright=True), OR any social seed uses provider="x_scraper"
 #   (Playwright also needs OS libs: `python -m playwright install-deps`)
 
 # 4. Database + scheduler + static
@@ -104,6 +105,97 @@ python manage.py shell -c "from django.db import router; from platform_sync.mode
 
 The crawler does nothing until `SeedSource` rows exist. Add them via the Django
 admin, the REST API (`POST /api/seeds/`), or `python manage.py crawl_seeds`.
+
+## X scraper session (self-hosted, non-Apify X monitoring)
+
+A SOCIAL seed with `meta.provider="x_scraper"` (see
+`discovery/services/x_scraper.py`'s module docstring) scrapes x.com directly
+with a real, logged-in browser session instead of paying for the Apify actor.
+Before enabling one:
+
+- **This is against X's Terms of Service.** X actively detects automated
+  sessions; the account behind it can be rate-limited or permanently banned.
+  Use an account you're comfortable losing, not a primary/personal one.
+- **Nobody upstream maintains this.** Unlike the Apify actor, the DOM
+  selectors this scrapes will silently break whenever X changes its
+  frontend — that's on this codebase to notice and fix, not a vendor.
+- Capture a session once (interactively, from somewhere with a display —
+  X forwarding, VNC, or a desktop shell into the container):
+  ```bash
+  docker exec -it crawler_web python manage.py x_scraper_login
+  ```
+  A visible Chromium window opens; log in by hand (including any
+  verification challenge), press Enter in the terminal once you're on your
+  timeline, and it saves the session to `X_SCRAPER_STORAGE_STATE`.
+  No display on the server (the normal case)? Use
+  `scripts/x_scraper_login_local.py` instead — same flow, zero project
+  dependencies, run on your own machine:
+  ```bash
+  pip install playwright && playwright install chromium
+  python scripts/x_scraper_login_local.py
+  ```
+  then copy the resulting JSON to the server's `X_SCRAPER_STORAGE_STATE`
+  path (`scp`, or drag it into VS Code's Explorer if connected over
+  Remote-SSH) and delete your local copy.
+- Verify it: `python manage.py test_x_scraper --terms "<keyword>" --max 5`.
+- Re-run the login command whenever the session expires, gets logged out
+  elsewhere, or the account gets challenged.
+- Treat the saved storage_state file as a credential — outside the repo,
+  never committed, restricted permissions.
+- **Set `X_SCRAPER_ALERT_EMAIL`** so you find out when the session dies
+  instead of it silently discovering nothing. Every run that comes back
+  with zero tweets checks whether the session actually looks logged-out/
+  challenged/suspended (vs. a genuinely empty search) before emailing —
+  see `x_scraper.py`'s "Session-health alerting" docstring section — and is
+  throttled to one email per reason every `X_SCRAPER_ALERT_COOLDOWN_HOURS`
+  (default 6h) so a still-broken session doesn't spam you every crawl.
+- Lower the ban/detection surface by keeping this seed's usage modest:
+  a generous `crawl_interval` (daily, like the existing Apify X seed),
+  `keyword_categories: ["brand"]` only (fewer searches per run), and not
+  running other automated tooling through the same account concurrently.
+
+## LinkedIn Crawlee scraper (self-hosted, non-Apify LinkedIn monitoring — PROTOTYPE)
+
+A SOCIAL seed with `meta.provider="crawlee"` (see
+`discovery/services/crawlee_linkedin.py`'s module docstring) scrapes
+linkedin.com directly via Crawlee's PlaywrightCrawler instead of paying for
+the Apify actor. Same session model as the X scraper above, and the same
+warnings apply, more so:
+
+- **This is against LinkedIn's Terms of Service**, and LinkedIn is generally
+  regarded as *more* aggressive than X about detecting and restricting
+  automated sessions. Use an account you're comfortable losing.
+- **Nobody upstream maintains this**, and unlike the X scraper's selectors
+  (reasonably stable `data-testid` attributes), this module's DOM selectors
+  are UNVERIFIED against a real session as of this writing — LinkedIn has no
+  equivalent stable-attribute convention. Expect to correct them after your
+  first real login.
+- Verified directly (no session): LinkedIn's content search and a company
+  page's posts tab both redirect straight to `/login` for an anonymous
+  browser — there is no cookie-free path, despite what the Apify actor this
+  replaces is named.
+- Capture a session once, from somewhere with a display:
+  ```bash
+  docker exec -it crawler_web python manage.py linkedin_crawlee_login
+  ```
+  No display on the server (the normal case)? Use
+  `scripts/linkedin_crawlee_login_local.py` on your own machine instead —
+  same flow, zero project dependencies:
+  ```bash
+  pip install playwright && playwright install chromium
+  python scripts/linkedin_crawlee_login_local.py
+  ```
+  then copy the resulting JSON to the server's `LINKEDIN_CRAWLEE_STORAGE_STATE`
+  path and delete your local copy.
+- Verify it: `python manage.py test_linkedin_crawlee --terms "<keyword>" --max 5`.
+  If it returns 0 posts against a real (non-empty) session, the DOM selectors
+  in `crawlee_linkedin.py` need correcting against LinkedIn's actual current
+  markup — that's expected first-pass work, not a sign the approach doesn't work.
+- Treat the saved storage_state file as a credential — outside the repo,
+  never committed, restricted permissions.
+- No session-health alerting has been ported from the X scraper yet (see
+  `crawlee_linkedin.py`'s "What's unverified" docstring section) — worth
+  doing once the selectors are confirmed working against a real session.
 
 ## Known gaps to address before exposing publicly
 

@@ -19,6 +19,7 @@ from fetcher.bridge import (
     _resolve_sentiment,
     _social_ave,
     push_competitor_to_platform,
+    push_social_for_org,
     push_social_to_platform,
     push_to_platform,
 )
@@ -243,8 +244,7 @@ class ParsePageBridgeIntegrationTests(TestCase):
              patch("fetcher.services.get_rule_for_page", return_value=None), \
              patch("fetcher.services.run_nlp", return_value={"sentiment": "positive"}), \
              patch("fetcher.services.check_and_mark_duplicate",
-                   side_effect=lambda a: setattr(a, "is_duplicate", is_duplicate)), \
-             patch("fetcher.services.index_article"):
+                   side_effect=lambda a: setattr(a, "is_duplicate", is_duplicate)):
             from fetcher.services import parse_page
             return parse_page(page)
 
@@ -326,6 +326,21 @@ class PushSocialToPlatformTests(TestCase):
         post = push_social_to_platform(art)[0]
         self.assertEqual(post.country, "Botswana")
 
+    def test_no_geofence_for_out_of_territory_post(self):
+        # Unlike push_to_platform/push_competitor_to_platform, social is
+        # deliberately NOT geofenced (2026-08-31) — a keyword match is enough,
+        # regardless of country. A post resolved to a country outside the
+        # org's own {org.country, "Botswana", "International"} set must still
+        # get created, not silently dropped.
+        org = make_org(name="Debswana", keywords=["Debswana"])
+        org.country = "Botswana"
+        org.save(update_fields=["country"])
+        art = make_article(title="Debswana diaspora meetup", country="United States",
+                           signals={"platform": "x"})
+        created = push_social_to_platform(art)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].country, "United States")
+
     def test_x_platform_stored_as_twitter(self):
         make_org(name="Debswana", keywords=["Debswana"])
         art = make_article(title="Debswana news", signals={"platform": "x"})
@@ -349,3 +364,86 @@ class PushSocialToPlatformTests(TestCase):
         push_social_to_platform(art)
         push_social_to_platform(art)
         self.assertEqual(SocialMediaPost.objects.count(), 1)
+
+    def test_facebook_group_platform_stored_distinctly(self):
+        make_org(name="Debswana", keywords=["Debswana"])
+        art = make_article(title="Debswana group post", signals={"platform": "facebook_group"})
+        created = push_social_to_platform(art)
+        self.assertEqual(created[0].platform, "Facebook Group")
+
+    def test_comment_headline_gets_prefixed(self):
+        make_org(name="Debswana", keywords=["Debswana"])
+        art = make_article(
+            title="Debswana should do more for the community",
+            signals={"platform": "facebook_group", "is_comment": True,
+                     "parent_url": "https://facebook.com/groups/1/posts/1"},
+        )
+        post = push_social_to_platform(art)[0]
+        self.assertTrue(post.headline.startswith("[Comment]"))
+        self.assertIn("Debswana should do more for the community", post.headline)
+
+    def test_group_post_headline_not_prefixed(self):
+        make_org(name="Debswana", keywords=["Debswana"])
+        art = make_article(title="Debswana group post", signals={"platform": "facebook_group"})
+        post = push_social_to_platform(art)[0]
+        self.assertFalse(post.headline.startswith("[Comment]"))
+
+
+class PushSocialForOrgTests(TestCase):
+    """
+    push_social_for_org() — the social mirror of push_article_for_org(): a
+    curator has already decided a post belongs to an org, so it bypasses the
+    keyword match push_social_to_platform() requires (needed for an org's own
+    branded posts whose text fuses the org name into a hashtag, e.g.
+    "#BPCRadioBotswanaRoadshow", which no word-boundary match can catch).
+    """
+
+    def test_creates_socialmediapost_without_keyword_match(self):
+        # No keyword of the org's appears anywhere in the article — the
+        # ordinary push_social_to_platform() would create nothing.
+        org = make_org(name="Botswana Power Corporation", keywords=["BPC"])
+        art = make_article(
+            title="At your service today at Mafia AKA Ko Diponeng!!",
+            signals={"platform": "facebook", "sentiment": "positive"},
+        )
+        self.assertEqual(push_social_to_platform(art), [])
+
+        post = push_social_for_org(art, org)
+        self.assertIsNotNone(post)
+        self.assertEqual(post.organization, org)
+        self.assertEqual(post.platform, "Facebook")
+        self.assertEqual(post.sentiment, "positive")
+        self.assertEqual(SocialMediaPost.objects.count(), 1)
+
+    def test_relevancy_still_computed_not_hand_overridden(self):
+        # The curator asserts the post belongs to the org, never how relevant
+        # it is — relevancy still comes from compute_relevancy() against the
+        # org's real keywords/competitors, same scorer every other path uses.
+        org = make_org(name="Botswana Power Corporation", keywords=["BPC"])
+        art = make_article(title="BPC restores power in Mahalapye",
+                           signals={"platform": "facebook"})
+        post = push_social_for_org(art, org)
+        self.assertGreater(post.relevancy, 0)
+
+    def test_dedup_on_org_and_url(self):
+        org = make_org(name="Botswana Power Corporation", keywords=["BPC"])
+        art = make_article(title="Roadshow update", signals={"platform": "facebook"})
+        push_social_for_org(art, org)
+        push_social_for_org(art, org)
+        self.assertEqual(SocialMediaPost.objects.count(), 1)
+
+    def test_no_url_returns_none(self):
+        org = make_org(name="Botswana Power Corporation", keywords=["BPC"])
+        art = make_article(title="No URL post", signals={"platform": "facebook"})
+        art.fetched_page.discovered_url.url = ""
+        art.fetched_page.discovered_url.save(update_fields=["url"])
+        self.assertIsNone(push_social_for_org(art, org))
+
+    def test_reach_and_ave_from_followers_signal(self):
+        org = make_org(name="Botswana Power Corporation", keywords=["BPC"])
+        art = make_article(
+            title="Roadshow update", signals={"platform": "facebook", "followers": 10000},
+        )
+        post = push_social_for_org(art, org)
+        self.assertEqual(post.reach, 10000)
+        self.assertEqual(float(post.ave), 3500.0)  # 10000 * 0.35

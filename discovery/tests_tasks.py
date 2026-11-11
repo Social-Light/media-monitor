@@ -12,7 +12,10 @@ from django.utils import timezone
 
 from core.models import URLStatusChoices
 from discovery.models import SeedSource, DiscoveredURL, SourceType
-from discovery.tasks import run_seed_discovery, run_all_seeds, _matches_keywords, _store_discovered_urls
+from discovery.tasks import (
+    run_seed_discovery, run_all_seeds, _matches_keywords, _store_discovered_urls,
+    _search_result_to_social_post, _matches_group_urls,
+)
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -312,3 +315,155 @@ class RunAllSeedsTaskTests(TestCase):
     def test_empty_db_returns_zero(self):
         result = run_all_seeds.apply()
         self.assertEqual(result.result["total"], 0)
+
+
+# ── _search_result_to_social_post (Tavily-etc. "ingest_as_social" bridge) ──────
+
+class SearchResultToSocialPostTests(TestCase):
+    """
+    Covers the Apify-free route to Facebook Group commentary: a search_api
+    seed (provider="tavily", meta={"ingest_as_social": True, "platform":
+    "facebook_group", "include_domains": ["facebook.com"], "topic": "general"})
+    reshapes search-engine results into the same social-post shape a native
+    SOCIAL seed produces — see run_discovery's docstring, "social" meta,
+    platform, for the full tradeoff vs. the Apify "facebook_group" provider.
+    """
+
+    def test_recognised_domain_overrides_default_platform(self):
+        item = {"url": "https://x.com/user/status/1", "title": "t", "snippet": "s"}
+        post = _search_result_to_social_post(item, default_platform="facebook")
+        self.assertEqual(post["platform"], "x")
+
+    def test_unrecognised_domain_falls_back_to_default_platform(self):
+        item = {"url": "https://news.example.com/a", "title": "t", "snippet": "s"}
+        post = _search_result_to_social_post(item, default_platform="facebook")
+        self.assertEqual(post["platform"], "facebook")
+
+    def test_facebook_page_url_tagged_facebook(self):
+        item = {"url": "https://facebook.com/somepage/posts/123", "title": "t", "snippet": "s"}
+        post = _search_result_to_social_post(item, default_platform="facebook_group")
+        self.assertEqual(post["platform"], "facebook")
+
+    def test_facebook_group_url_tagged_facebook_group(self):
+        item = {"url": "https://facebook.com/groups/mining-talk/posts/999",
+                 "title": "t", "snippet": "commentary about the mine"}
+        post = _search_result_to_social_post(item, default_platform="facebook")
+        self.assertEqual(post["platform"], "facebook_group")
+
+    def test_facebook_group_url_with_www_still_detected(self):
+        item = {"url": "https://www.facebook.com/groups/123456/permalink/789/",
+                 "title": "t", "snippet": "s"}
+        post = _search_result_to_social_post(item, default_platform="facebook")
+        self.assertEqual(post["platform"], "facebook_group")
+
+    def test_maps_search_result_fields_onto_social_shape(self):
+        item = {"url": "https://facebook.com/groups/1/posts/2",
+                 "title": "Debswana debate", "snippet": "Community reacts to the news",
+                 "published_at": "2026-08-20"}
+        post = _search_result_to_social_post(item, default_platform="facebook")
+        self.assertEqual(post["title"], "Debswana debate")
+        self.assertEqual(post["text"], "Community reacts to the news")
+        self.assertEqual(post["snippet"], "Community reacts to the news")
+        self.assertEqual(post["published_at"], "2026-08-20")
+        self.assertEqual(post["source_type"], "social")
+        self.assertEqual(post["followers"], 0)
+        self.assertEqual(post["engagement"], {})
+
+
+# ── _matches_group_urls ("select the groups I'm interested in" filter) ────────
+
+class MatchesGroupUrlsTests(TestCase):
+    def test_matches_exact_group_url(self):
+        self.assertTrue(_matches_group_urls(
+            "https://facebook.com/groups/123", ["https://facebook.com/groups/123"],
+        ))
+
+    def test_matches_post_under_configured_group(self):
+        self.assertTrue(_matches_group_urls(
+            "https://facebook.com/groups/123/posts/999",
+            ["https://facebook.com/groups/123"],
+        ))
+
+    def test_scheme_and_www_are_ignored(self):
+        self.assertTrue(_matches_group_urls(
+            "http://www.facebook.com/groups/123/posts/999",
+            ["facebook.com/groups/123"],
+        ))
+
+    def test_different_group_does_not_match(self):
+        self.assertFalse(_matches_group_urls(
+            "https://facebook.com/groups/456/posts/1",
+            ["https://facebook.com/groups/123"],
+        ))
+
+    def test_page_url_does_not_match_group_filter(self):
+        self.assertFalse(_matches_group_urls(
+            "https://facebook.com/somepage/posts/1",
+            ["https://facebook.com/groups/123"],
+        ))
+
+    def test_matches_any_of_multiple_configured_groups(self):
+        group_urls = ["https://facebook.com/groups/123", "https://facebook.com/groups/456"]
+        self.assertTrue(_matches_group_urls("https://facebook.com/groups/456/posts/1", group_urls))
+
+    def test_empty_group_urls_matches_nothing(self):
+        self.assertFalse(_matches_group_urls("https://facebook.com/groups/123", []))
+
+    def test_prefix_does_not_false_positive_on_similar_id(self):
+        # "/groups/123" must not match "/groups/1234" — startswith on the
+        # normalised URL alone would wrongly do this without a boundary check.
+        self.assertFalse(_matches_group_urls(
+            "https://facebook.com/groups/1234/posts/1",
+            ["https://facebook.com/groups/123"],
+        ))
+
+
+# ── run_seed_discovery: group_urls filter on a Tavily-driven facebook_group seed ──
+
+class RunSeedDiscoveryGroupUrlsFilterTests(TestCase):
+    """
+    A SEARCH_API seed with ingest_as_social + group_urls narrows a broad
+    Tavily facebook.com search down to only the configured Groups before
+    ingesting — see discovery/tasks.py's _matches_group_urls.
+    """
+
+    def setUp(self):
+        self.seed = make_seed(
+            source_type=SourceType.SEARCH_API,
+            url="https://tavily.example/facebook-groups",
+            meta={
+                "provider": "tavily", "ingest_as_social": True,
+                "platform": "facebook_group",
+                "include_domains": ["facebook.com"],
+                "group_urls": ["https://facebook.com/groups/123"],
+            },
+        )
+
+    def _results(self):
+        return [
+            {"url": "https://facebook.com/groups/123/posts/1",
+             "title": "In group", "snippet": "Debswana commentary"},
+            {"url": "https://facebook.com/groups/999/posts/2",
+             "title": "Wrong group", "snippet": "Debswana commentary"},
+            {"url": "https://facebook.com/somepage/posts/3",
+             "title": "A page, not a group", "snippet": "Debswana commentary"},
+        ]
+
+    def test_only_configured_group_results_are_ingested(self):
+        with patch("discovery.tasks.run_discovery", return_value=self._results()), \
+             patch("discovery.tasks.ingest_social_post", return_value=object()) as mock_ingest:
+            result = run_seed_discovery.apply(args=[self.seed.pk])
+
+        self.assertEqual(mock_ingest.call_count, 1)
+        ingested_post = mock_ingest.call_args[0][1]
+        self.assertEqual(ingested_post["url"], "https://facebook.com/groups/123/posts/1")
+        self.assertEqual(result.result["new"], 1)
+
+    def test_no_group_urls_ingests_everything_matching_domain(self):
+        self.seed.meta = {**self.seed.meta, "group_urls": None}
+        self.seed.save()
+        with patch("discovery.tasks.run_discovery", return_value=self._results()), \
+             patch("discovery.tasks.ingest_social_post", return_value=object()) as mock_ingest:
+            run_seed_discovery.apply(args=[self.seed.pk])
+
+        self.assertEqual(mock_ingest.call_count, 3)

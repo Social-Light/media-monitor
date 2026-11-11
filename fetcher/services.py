@@ -30,10 +30,11 @@ import time
 from urllib.parse import urlparse
 
 import newspaper
+from django.db import IntegrityError
 
 from core.models import URLStatusChoices
 from core.throttle import wait_for_domain
-from core.utils import get_session
+from core.utils import get_session, strip_nul
 from discovery.models import DiscoveredURL
 from fetcher.country import detect_country
 from fetcher.dedup import check_and_mark_duplicate
@@ -41,10 +42,6 @@ from fetcher.extractor import apply_rule, get_rule_for_page
 from fetcher.news_filter import is_news_article
 from fetcher.nlp import run_nlp
 from fetcher.playwright_fetcher import render_page
-from fetcher.search import index_article
-from alerts.matching import check_alerts
-from alerts.notifications import dispatch_notifications
-from matching.matcher import match_article
 from fetcher.bridge import push_competitor_to_platform, push_to_platform
 
 logger = logging.getLogger(__name__)
@@ -95,14 +92,22 @@ def fetch_page(discovered_url: DiscoveredURL):
             encoding     = response.encoding or ""
             fetch_ok     = response.ok
 
-        fetched_page = FetchedPage.objects.create(
-            discovered_url    = discovered_url,
-            status_code       = status_code,
-            content_type      = content_type,
-            encoding          = encoding,
-            raw_html          = raw_html,
-            fetch_duration_ms = duration_ms,
-        )
+        try:
+            fetched_page = FetchedPage.objects.create(
+                discovered_url    = discovered_url,
+                status_code       = status_code,
+                content_type      = content_type,
+                encoding          = encoding,
+                raw_html          = strip_nul(raw_html),
+                fetch_duration_ms = duration_ms,
+            )
+        except IntegrityError:
+            # discovered_url is a OneToOneField — this fires when a concurrent
+            # dispatch already fetched (and is likely already parsing) the same
+            # DiscoveredURL. That attempt owns the outcome; don't overwrite its
+            # status/error_message here, just bow out quietly.
+            logger.info("Fetch skipped for %s — already fetched by a concurrent task", url)
+            return None
 
         if fetch_ok:
             discovered_url.status = URLStatusChoices.FETCHED
@@ -126,7 +131,7 @@ def fetch_page(discovered_url: DiscoveredURL):
 
 # ── Step 2: Parse ─────────────────────────────────────────────────────────────
 
-def parse_page(fetched_page):
+def parse_page(fetched_page, date_range=None):
     """
     Extract clean article content from a FetchedPage using newspaper3k.
 
@@ -135,6 +140,10 @@ def parse_page(fetched_page):
 
     Args:
         fetched_page: The FetchedPage instance to parse.
+        date_range:   Optional (start_date, end_date) forwarded to
+                      is_news_article() for a historical backfill — see its
+                      docstring. None (default) preserves the normal
+                      current-month-only gate for live/scheduled crawls.
 
     Returns:
         ParsedArticle instance on success, None on failure.
@@ -154,9 +163,9 @@ def parse_page(fetched_page):
         return None
 
     # Extract all available signals from newspaper3k
-    title       = (article.title or "").strip()
-    body_text   = (article.text  or "").strip()
-    author      = ", ".join(article.authors)[:255]
+    title       = strip_nul((article.title or "").strip())
+    body_text   = strip_nul((article.text  or "").strip())
+    author      = strip_nul(", ".join(article.authors))[:255]
     published_at = article.publish_date
     language    = (article.meta_lang or "").strip()[:10]
     source_domain = urlparse(url).netloc
@@ -190,7 +199,7 @@ def parse_page(fetched_page):
         title = fetched_page.discovered_url.title or ""
 
     # Use meta description as summary fallback
-    summary = (article.meta_description or "").strip()
+    summary = strip_nul((article.meta_description or "").strip())
 
     parsed_article = ParsedArticle.objects.create(
         fetched_page  = fetched_page,
@@ -212,26 +221,7 @@ def parse_page(fetched_page):
         logger.warning("Dedup check failed for %s: %s", url, exc)
 
     try:
-        if not parsed_article.is_duplicate:
-            index_article(parsed_article)
-    except Exception as exc:
-        logger.warning("Elasticsearch indexing failed for %s: %s", url, exc)
-
-    try:
-        if not parsed_article.is_duplicate:
-            for match in check_alerts(parsed_article):
-                dispatch_notifications(match)
-    except Exception as exc:
-        logger.warning("Alert matching failed for %s: %s", url, exc)
-
-    try:
-        if not parsed_article.is_duplicate:
-            match_article(parsed_article)
-    except Exception as exc:
-        logger.warning("Organisation matching failed for %s: %s", url, exc)
-
-    try:
-        if not parsed_article.is_duplicate and is_news_article(parsed_article):
+        if not parsed_article.is_duplicate and is_news_article(parsed_article, date_range=date_range):
             push_to_platform(parsed_article)
             push_competitor_to_platform(parsed_article)
     except Exception as exc:
@@ -250,11 +240,19 @@ def parse_page(fetched_page):
 
 # ── Step 3: Combined pipeline ─────────────────────────────────────────────────
 
-def fetch_and_parse(discovered_url: DiscoveredURL) -> dict:
+def fetch_and_parse(discovered_url: DiscoveredURL, date_range=None) -> dict:
     """
     Run the full fetch → parse pipeline for one DiscoveredURL.
 
     Called directly by the Celery task.
+
+    Args:
+        discovered_url: The DiscoveredURL to fetch and parse.
+        date_range:     Optional (start_date, end_date), forwarded to
+                        parse_page()/is_news_article() — see is_news_article's
+                        docstring. Used by backfill_org for historical
+                        back-search; every live/scheduled call site leaves
+                        this None and gets the unchanged current-month gate.
 
     Returns:
         A result dict the task uses for logging and monitoring:
@@ -271,7 +269,7 @@ def fetch_and_parse(discovered_url: DiscoveredURL) -> dict:
     if fetched_page is None:
         return {"url": url, "status": "fetch_failed"}
 
-    parsed_article = parse_page(fetched_page)
+    parsed_article = parse_page(fetched_page, date_range=date_range)
     if parsed_article is None:
         return {"url": url, "status": "parse_failed"}
 

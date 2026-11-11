@@ -10,9 +10,20 @@ Usage:
   python manage.py test_apify --platform x --terms "Debswana" --terms "diamonds"
   python manage.py test_apify --platform facebook --terms "Botswana mining" --max 20
   python manage.py test_apify --platform x --terms "Debswana" --seed 3 --ingest
+  python manage.py test_apify --platform x --terms "Debswana" --token apify_api_xxx
+  python manage.py test_apify --platform x --terms "Debswana" --token apify_api_xxx --task myuser/x-mentions-task
 
-Requires APIFY_API_TOKEN in the environment. Without it, fetch_mentions returns
-an empty list (and this command says so) rather than erroring.
+Requires a token for the platform: --token, else the platform's entry in
+settings CRAWLER["APIFY_TOKENS"] (APIFY_API_TOKEN_X / _FACEBOOK / _INSTAGRAM /
+_LINKEDIN), else the shared APIFY_API_TOKEN — see fetch_mentions()'s docstring.
+Without one, fetch_mentions returns an empty list (and this command says so)
+rather than erroring. --token is handy for smoke-testing a new Apify account's
+token before adding it to .env.
+
+--task runs a saved Apify Task instead of the platform's bare Actor (see
+fetch_mentions()'s docstring and apify.py's _run_task()) — handy for
+smoke-testing a Task's console-configured input (proxy, cookies, etc.) before
+adding it to .env as APIFY_TASK_X / _FACEBOOK / _INSTAGRAM / _LINKEDIN.
 """
 from django.core.management.base import BaseCommand, CommandError
 
@@ -44,6 +55,17 @@ class Command(BaseCommand):
             "--seed", type=int, default=None,
             help="SeedSource id to attribute ingested posts to. Required with --ingest.",
         )
+        parser.add_argument(
+            "--token", default=None,
+            help="Apify API token to use for this run, overriding APIFY_TOKENS/"
+                 "APIFY_API_TOKEN — handy for smoke-testing a new account's token.",
+        )
+        parser.add_argument(
+            "--task", dest="task_id", default=None,
+            help="Apify Task id/name to run instead of the platform's bare Actor, "
+                 "overriding APIFY_TASKS — handy for smoke-testing a saved Task's "
+                 "config before adding it to .env.",
+        )
 
     def handle(self, *args, **options):
         # Social posts routinely contain emoji; the Windows console is cp1252 and
@@ -60,12 +82,15 @@ class Command(BaseCommand):
             raise CommandError("At least one --terms value is required.")
 
         self.stdout.write(f"Searching {platform} for {terms} (max {options['max']})...")
-        posts = fetch_mentions(platform, terms, max_items=options["max"])
+        posts = fetch_mentions(platform, terms, max_items=options["max"],
+                               token=options["token"], task_id=options["task_id"])
 
         if not posts:
             self.stdout.write(self.style.WARNING(
-                "No posts returned. Check APIFY_API_TOKEN, the actor for this "
-                "platform, and that the search terms have recent activity."
+                "No posts returned. Check the token (--token, APIFY_TOKENS, or "
+                "APIFY_API_TOKEN), the task/actor for this platform (--task, "
+                "APIFY_TASKS, or APIFY_ACTORS), and that the search terms have "
+                "recent activity."
             ))
             return
 

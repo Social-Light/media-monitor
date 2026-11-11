@@ -7,7 +7,7 @@ writes into monitor_onlinearticle scores on the same 0–100 scale as coverage t
 platform ingests itself (CSV / webhook / manual). If the platform changes its
 scoring, update this file to match.
 
-Score = sum of per-term weights over the headline + summary (word-boundary,
+Score = sum of per-term weights over the headline + summary + body (word-boundary,
 case-insensitive), with a small repeat bonus, capped at 100:
   brand keyword      = 50
   personnel/campaign = 30   (DEFAULT_WEIGHT = 20 for unknown categories)
@@ -46,8 +46,15 @@ def _scoring_terms(keywords, competitors):
                 yield term, COMPETITOR_WEIGHT
 
 
-def compute_relevancy(headline, summary="", keywords=None, org=None, competitors=None):
+def compute_relevancy(headline, summary="", body="", keywords=None, org=None, competitors=None):
     """Return a 0–100 relevancy score for the given text.
+
+    ``body`` is optional full article/post text, scored on equal footing with
+    headline + summary — matches this module's own capture logic in bridge.py's
+    _matched_terms(), which already scans full title+body. Without it, an article
+    could be captured as coverage yet score 0 and sit below the platform's
+    display-time relevancy threshold, purely because its headline paraphrased the
+    matched term instead of quoting it.
 
     Pass ``keywords`` (Keyword instances) and/or ``competitors`` (Competitor
     instances), or ``org`` to load both. With nothing tracked the score is 0.
@@ -59,7 +66,7 @@ def compute_relevancy(headline, summary="", keywords=None, org=None, competitors
     if not keywords and not competitors:
         return 0.0
 
-    text = f"{headline or ''} {summary or ''}".lower()
+    text = f"{headline or ''} {summary or ''} {body or ''}".lower()
     if not text.strip():
         return 0.0
 

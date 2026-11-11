@@ -65,8 +65,6 @@ PROJECT_APPS: list[str] = [
     "fetcher",
     "api",
     "dashboard",
-    "alerts",
-    "matching",
     "platform_sync",
 ]
 
@@ -172,15 +170,50 @@ CRAWLER = {
     "GOOGLE_CSE_ID":      env("GOOGLE_CSE_ID",           default=""),
     "SERPER_API_KEY":     env("SERPER_API_KEY",          default=""),
     "TAVILY_API_KEY":     env("TAVILY_API_KEY",          default=""),
+    # Second Tavily account's key — search_tavily() falls back to this when a
+    # request on the primary key fails (in practice: HTTP 432, "exceeds your
+    # plan's set usage limit" once the primary's monthly/trial credits run
+    # out). Optional; leave blank to run on just the primary key.
+    "TAVILY_API_KEY_2":   env("TAVILY_API_KEY_2",        default=""),
+    # Self-hosted metasearch — no API key, just a reachable instance URL.
+    # See discovery/services/search_api.py's module docstring.
+    "SEARXNG_URL":        env("SEARXNG_URL",             default=""),
+    # Groq (hosted Llama) — powers the search query-planner (discovery/services/
+    # query_planner.py) and the geo-context search-query planner
+    # (discovery/services/geo_context_planner.py) — both reuse this same key.
+    "GROQ_API_KEY":       env("GROQ_API_KEY",            default=""),
+    # Optional fallback keys for fetcher/relevancy_ai.py's acronym-only
+    # disambiguation check ONLY (see that module's _groq_api_keys()) — the
+    # query planners above still use GROQ_API_KEY alone. Added after the
+    # 2026-09-18 incident where a single key's model-specific 200k-tokens/day
+    # cap (shared across every caller of that model on this key) got
+    # exhausted by routine query-planning traffic before a bulk ingest even
+    # started, so every acronym check failed for the rest of the day with no
+    # fallback. Blank/unset entries are skipped; leave all unset to run on
+    # just the primary key.
+    "GROQ_API_KEY_2":     env("GROQ_API_KEY_2",          default=""),
+    "GROQ_API_KEY_3":     env("GROQ_API_KEY_3",          default=""),
 
     # ── Apify (social media monitoring) ─────────────────────────────────────
-    # One API token; one Actor per platform. Actor IDs are env-overridable
-    # because the marketplace's "best" scraper for each platform changes over
-    # time — swapping an actor must never need a code change. Per-seed
-    # meta["actor_input"] can override the request body for fine tuning.
+    # One shared API token by default; one Actor per platform. Actor IDs are
+    # env-overridable because the marketplace's "best" scraper for each
+    # platform changes over time — swapping an actor must never need a code
+    # change. Per-seed meta["actor_input"] can override the request body for
+    # fine tuning, and meta["apify_token"] can override the token itself.
     "APIFY_API_TOKEN":    env("APIFY_API_TOKEN",         default=""),
     "APIFY_MAX_ITEMS":    env.int("APIFY_MAX_ITEMS",     default=50),
     "APIFY_TIMEOUT":      env.int("APIFY_TIMEOUT",       default=120),
+    # Per-platform token overrides — lets separate Apify accounts (e.g. two
+    # free-tier accounts, each with their own monthly usage credit) run
+    # different platforms so one platform's volume never eats another's
+    # quota. Any platform left blank here falls back to the shared
+    # APIFY_API_TOKEN above; fetch_mentions() does the actual fallback.
+    "APIFY_TOKENS": {
+        "x":         env("APIFY_API_TOKEN_X",         default=""),
+        "facebook":  env("APIFY_API_TOKEN_FACEBOOK",  default=""),
+        "instagram": env("APIFY_API_TOKEN_INSTAGRAM", default=""),
+        "linkedin":  env("APIFY_API_TOKEN_LINKEDIN",  default=""),
+    },
     # AVE (Advertising Value Equivalent) for social posts. The platform's own
     # social data uses ave = reach * 0.35 (reach = follower/audience count),
     # consistent across X/Facebook/Instagram/LinkedIn — so we mirror that rate.
@@ -191,23 +224,76 @@ CRAWLER = {
         "facebook":  env("APIFY_ACTOR_FACEBOOK",  default="apify/facebook-posts-scraper"),
         "instagram": env("APIFY_ACTOR_INSTAGRAM", default="apify/instagram-scraper"),
         "linkedin":  env("APIFY_ACTOR_LINKEDIN",  default="apimaestro/linkedin-posts-search-scraper-no-cookies"),
+        # No "facebook_group" entry — Facebook Groups are reached free, with
+        # no Apify Actor, via either discovery/services/crawlee_facebook_group.py
+        # (provider="crawlee", see FACEBOOK_CRAWLEE_* below) or Tavily search
+        # (SEARCH_API provider="tavily", see run_discovery's docstring).
+    },
+    # Optional per-platform Apify Task overrides — if an Actor above was saved
+    # as a Task in the Apify console (with its own configured input: proxy,
+    # cookies, custom fields, etc.), point the platform at the Task's id/name
+    # here instead of running the bare Actor. fetch_mentions() then runs the
+    # Task endpoint, which merges our dynamic search terms/limits into the
+    # Task's saved input rather than replacing it outright — see
+    # discovery/services/apify.py's _run_task() docstring. Takes priority over
+    # APIFY_ACTORS for that platform when both are set; leave blank to run
+    # the Actor directly (the default).
+    "APIFY_TASKS": {
+        "x":         env("APIFY_TASK_X",         default=""),
+        "facebook":  env("APIFY_TASK_FACEBOOK",  default=""),
+        "instagram": env("APIFY_TASK_INSTAGRAM", default=""),
+        "linkedin":  env("APIFY_TASK_LINKEDIN",  default=""),
     },
 
-    # ── Facebook Graph API (official, non-Apify path) ───────────────────────
-    # Direct-to-Meta alternative to the Apify "facebook" actor above — see
-    # discovery/services/facebook_graph.py's module docstring for the access-
-    # tier distinction (Pages you administer vs. third-party Pages, which
-    # need Meta App Review). One shared long-lived Page/User token by default;
-    # a seed can override per-page via meta["access_token"].
-    "FACEBOOK_ACCESS_TOKEN":  env("FACEBOOK_ACCESS_TOKEN",  default=""),
-    "FACEBOOK_GRAPH_VERSION": env("FACEBOOK_GRAPH_VERSION", default="v21.0"),
-}
+    # ── X scraper (self-hosted, non-Apify path) ─────────────────────────────
+    # Direct-to-x.com alternative to the Apify "x" actor above — see
+    # discovery/services/x_scraper.py's module docstring for the ToS/session
+    # tradeoffs. X_SCRAPER_STORAGE_STATE is a Playwright storage_state JSON
+    # file (login cookies), captured via `manage.py x_scraper_login` — treat
+    # it as a credential, never commit it.
+    "X_SCRAPER_STORAGE_STATE":   env("X_SCRAPER_STORAGE_STATE",    default=""),
+    "X_SCRAPER_MAX_ITEMS":       env.int("X_SCRAPER_MAX_ITEMS",       default=50),
+    "X_SCRAPER_MAX_SCROLLS":     env.int("X_SCRAPER_MAX_SCROLLS",     default=10),
+    "X_SCRAPER_SCROLL_PAUSE_MS": env.int("X_SCRAPER_SCROLL_PAUSE_MS", default=1500),
+    "X_SCRAPER_NAV_TIMEOUT_MS":  env.int("X_SCRAPER_NAV_TIMEOUT_MS",  default=30000),
+    # Session-health alerting (see x_scraper.py's "Session-health alerting"
+    # docstring section). Blank email = disabled (opt-in, like every other
+    # credential-gated feature in this dict).
+    "X_SCRAPER_ALERT_EMAIL":          env("X_SCRAPER_ALERT_EMAIL",          default=""),
+    "X_SCRAPER_ALERT_COOLDOWN_HOURS": env.int("X_SCRAPER_ALERT_COOLDOWN_HOURS", default=6),
+    # Where throttle state is persisted. Blank = default to
+    # "<X_SCRAPER_STORAGE_STATE>.alerts.json".
+    "X_SCRAPER_ALERT_STATE_FILE":     env("X_SCRAPER_ALERT_STATE_FILE",     default=""),
 
-# ── Elasticsearch ─────────────────────────────────────────────────────────────
-ELASTICSEARCH = {
-    "HOSTS":   [env("ELASTICSEARCH_URL",      default="http://localhost:9200")],
-    "INDEX":   env("ELASTICSEARCH_INDEX",     default="articles"),
-    "TIMEOUT": env.int("ELASTICSEARCH_TIMEOUT", default=10),
+    # ── LinkedIn Crawlee scraper (self-hosted, non-Apify path) — PROTOTYPE ──
+    # Direct-to-linkedin.com alternative to the Apify "linkedin" actor above,
+    # built on Crawlee instead of raw Playwright — see discovery/services/
+    # crawlee_linkedin.py's module docstring for the ToS/session tradeoffs
+    # AND what's still unverified (DOM selectors) before relying on this.
+    # LINKEDIN_CRAWLEE_STORAGE_STATE is a Playwright storage_state JSON file
+    # (login cookies), captured via `manage.py linkedin_crawlee_login` — treat
+    # it as a credential, never commit it.
+    "LINKEDIN_CRAWLEE_STORAGE_STATE":  env("LINKEDIN_CRAWLEE_STORAGE_STATE",  default=""),
+    "LINKEDIN_CRAWLEE_MAX_ITEMS":      env.int("LINKEDIN_CRAWLEE_MAX_ITEMS",  default=20),
+    "LINKEDIN_CRAWLEE_NAV_TIMEOUT_MS": env.int("LINKEDIN_CRAWLEE_NAV_TIMEOUT_MS", default=30000),
+
+    # ── Facebook Group Crawlee scraper (self-hosted, free, no Apify) — PROTOTYPE ──
+    # Replaces the old Apify "facebook_group" Actor pair (facebook-groups-
+    # scraper + facebook-comments-scraper) with a self-hosted Crawlee/
+    # Playwright session, same build as crawlee_linkedin.py above — see
+    # discovery/services/crawlee_facebook_group.py's module docstring for the
+    # ToS/session tradeoffs (Facebook is more aggressive than LinkedIn about
+    # detecting automation — read that before enabling) AND what's still
+    # unverified (DOM selectors) before relying on this.
+    # FACEBOOK_CRAWLEE_STORAGE_STATE is a Playwright storage_state JSON file
+    # (login cookies), captured via `manage.py facebook_crawlee_login` — treat
+    # it as a credential, never commit it.
+    "FACEBOOK_CRAWLEE_STORAGE_STATE":       env("FACEBOOK_CRAWLEE_STORAGE_STATE", default=""),
+    "FACEBOOK_CRAWLEE_MAX_ITEMS":           env.int("FACEBOOK_CRAWLEE_MAX_ITEMS", default=20),
+    "FACEBOOK_CRAWLEE_COMMENTS_MAX_ITEMS":  env.int("FACEBOOK_CRAWLEE_COMMENTS_MAX_ITEMS", default=50),
+    "FACEBOOK_CRAWLEE_NAV_TIMEOUT_MS":      env.int("FACEBOOK_CRAWLEE_NAV_TIMEOUT_MS", default=30000),
+    "FACEBOOK_CRAWLEE_SCROLL_PAUSE_MS":     env.int("FACEBOOK_CRAWLEE_SCROLL_PAUSE_MS", default=1500),
+    "FACEBOOK_CRAWLEE_MAX_SCROLLS":         env.int("FACEBOOK_CRAWLEE_MAX_SCROLLS", default=8),
 }
 
 # ── Celery ────────────────────────────────────────────────────────────────────

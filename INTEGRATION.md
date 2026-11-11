@@ -81,7 +81,7 @@ PLATFORM_DB_URL=postgres://sociallight:sociallight_password@db:5432/sociallight
 REDIS_URL=redis://redis:6379/1
 
 # Email — Resend via Anymail (same sender as the platform)
-DEFAULT_FROM_EMAIL=Social Light <noreply@sociallight.africa>
+DEFAULT_FROM_EMAIL=Social Light <support@sociallight.africa>
 EMAIL_BACKEND=anymail.backends.resend.EmailBackend
 RESEND_API_KEY=<resend api key>
 # (SMTP fallback instead of Anymail: EMAIL_BACKEND=django.core.mail.backends.smtp.EmailBackend

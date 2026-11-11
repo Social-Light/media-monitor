@@ -20,6 +20,7 @@ from discovery.services.apify import (
     _normalise,
     _parse_date,
     _run_actor,
+    _run_task,
     fetch_mentions,
 )
 
@@ -38,6 +39,20 @@ APIFY_SETTINGS = {
 }
 
 NO_TOKEN_SETTINGS = {**APIFY_SETTINGS, "APIFY_API_TOKEN": ""}
+
+# Two separate Apify accounts: X gets its own token, Facebook falls back to
+# the shared one (its APIFY_TOKENS entry is blank).
+PLATFORM_TOKEN_SETTINGS = {
+    **APIFY_SETTINGS,
+    "APIFY_TOKENS": {"x": "x-account-token", "facebook": ""},
+}
+
+# X is saved as an Apify Task (console-configured input); facebook has no
+# Task entry, so it still runs the bare Actor.
+PLATFORM_TASK_SETTINGS = {
+    **APIFY_SETTINGS,
+    "APIFY_TASKS": {"x": "myuser/x-mentions-task", "facebook": ""},
+}
 
 
 # ── Field helpers ───────────────────────────────────────────────────────────────
@@ -278,6 +293,45 @@ class RunActorTests(TestCase):
         self.assertEqual(_run_actor("actor/x", {}, "tok", 30), [])
 
 
+# ── _run_task ───────────────────────────────────────────────────────────────────
+
+@override_settings(CRAWLER=APIFY_SETTINGS)
+class RunTaskTests(TestCase):
+    @patch("discovery.services.apify.get_session")
+    def test_returns_dataset_items(self, mock_get_session):
+        response = MagicMock()
+        response.json.return_value = [{"url": "u", "text": "t"}]
+        session = MagicMock()
+        session.post.return_value = response
+        mock_get_session.return_value = session
+
+        items = _run_task("myuser/x-mentions-task", {"q": 1}, "tok", 30)
+        self.assertEqual(items, [{"url": "u", "text": "t"}])
+        args, kwargs = session.post.call_args
+        self.assertEqual(
+            args[0],
+            "https://api.apify.com/v2/actor-tasks/myuser~x-mentions-task/run-sync-get-dataset-items",
+        )
+        self.assertEqual(kwargs["headers"], {"Authorization": "Bearer tok"})
+        self.assertEqual(kwargs["json"], {"q": 1})
+
+    @patch("discovery.services.apify.get_session")
+    def test_http_error_returns_empty(self, mock_get_session):
+        session = MagicMock()
+        session.post.side_effect = Exception("boom")
+        mock_get_session.return_value = session
+        self.assertEqual(_run_task("task/x", {}, "tok", 30), [])
+
+    @patch("discovery.services.apify.get_session")
+    def test_non_list_payload_returns_empty(self, mock_get_session):
+        response = MagicMock()
+        response.json.return_value = {"error": "rate limited"}
+        session = MagicMock()
+        session.post.return_value = response
+        mock_get_session.return_value = session
+        self.assertEqual(_run_task("task/x", {}, "tok", 30), [])
+
+
 # ── fetch_mentions ──────────────────────────────────────────────────────────────
 
 class FetchMentionsTests(TestCase):
@@ -328,6 +382,35 @@ class FetchMentionsTests(TestCase):
         self.assertEqual(payload["searchTerms"], ["Debswana"])
         self.assertEqual(token, "fake-token")
 
+    @override_settings(CRAWLER=PLATFORM_TOKEN_SETTINGS)
+    @patch("discovery.services.apify._run_actor")
+    def test_platform_token_used_when_configured(self, mock_run):
+        # X has its own APIFY_TOKENS entry — use it over the shared token.
+        mock_run.return_value = []
+        fetch_mentions("x", ["gold"])
+        _, _, token, _ = mock_run.call_args[0]
+        self.assertEqual(token, "x-account-token")
+
+    @override_settings(CRAWLER=PLATFORM_TOKEN_SETTINGS)
+    @patch("discovery.services.apify._run_actor")
+    def test_platform_token_falls_back_to_shared(self, mock_run):
+        # Facebook's APIFY_TOKENS entry is blank — fall back to APIFY_API_TOKEN.
+        mock_run.return_value = []
+        fetch_mentions(
+            "facebook", [],
+            actor_input={"startUrls": [{"url": "https://facebook.com/mmgsocial"}]},
+        )
+        _, _, token, _ = mock_run.call_args[0]
+        self.assertEqual(token, "fake-token")
+
+    @override_settings(CRAWLER=PLATFORM_TOKEN_SETTINGS)
+    @patch("discovery.services.apify._run_actor")
+    def test_explicit_token_overrides_platform_default(self, mock_run):
+        mock_run.return_value = []
+        fetch_mentions("x", ["gold"], token="seed-override-token")
+        _, _, token, _ = mock_run.call_args[0]
+        self.assertEqual(token, "seed-override-token")
+
     @override_settings(CRAWLER=APIFY_SETTINGS)
     @patch("discovery.services.apify._run_actor")
     def test_actor_input_overrides_default(self, mock_run):
@@ -337,3 +420,41 @@ class FetchMentionsTests(TestCase):
         self.assertEqual(payload["sort"], "Top")
         self.assertEqual(payload["extra"], 1)
         self.assertEqual(payload["searchTerms"], ["gold"])
+
+    @override_settings(CRAWLER=PLATFORM_TASK_SETTINGS)
+    @patch("discovery.services.apify._run_task")
+    @patch("discovery.services.apify._run_actor")
+    def test_task_used_when_configured(self, mock_run_actor, mock_run_task):
+        # X has an APIFY_TASKS entry — run the Task, not the bare Actor.
+        mock_run_task.return_value = []
+        fetch_mentions("x", ["gold"])
+        mock_run_actor.assert_not_called()
+        task_id, payload, token, _ = mock_run_task.call_args[0]
+        self.assertEqual(task_id, "myuser/x-mentions-task")
+        self.assertEqual(payload["searchTerms"], ["gold"])
+        self.assertEqual(token, "fake-token")
+
+    @override_settings(CRAWLER=PLATFORM_TASK_SETTINGS)
+    @patch("discovery.services.apify._run_task")
+    @patch("discovery.services.apify._run_actor")
+    def test_falls_back_to_actor_when_no_task_configured(self, mock_run_actor, mock_run_task):
+        # Facebook's APIFY_TASKS entry is blank — run the bare Actor as usual.
+        mock_run_actor.return_value = []
+        fetch_mentions(
+            "facebook", [],
+            actor_input={"startUrls": [{"url": "https://facebook.com/mmgsocial"}]},
+        )
+        mock_run_task.assert_not_called()
+        mock_run_actor.assert_called_once()
+
+    @override_settings(CRAWLER=APIFY_SETTINGS)
+    @patch("discovery.services.apify._run_task")
+    @patch("discovery.services.apify._run_actor")
+    def test_explicit_task_id_overrides_actor_and_settings(self, mock_run_actor, mock_run_task):
+        # No APIFY_TASKS entry at all here — an explicit task_id kwarg (the
+        # management command's --task) still wins over running the Actor.
+        mock_run_task.return_value = []
+        fetch_mentions("x", ["gold"], task_id="myuser/x-smoke-test-task")
+        mock_run_actor.assert_not_called()
+        task_id = mock_run_task.call_args[0][0]
+        self.assertEqual(task_id, "myuser/x-smoke-test-task")

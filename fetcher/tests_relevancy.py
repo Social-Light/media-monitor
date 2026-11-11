@@ -71,3 +71,18 @@ class ComputeRelevancyTests(SimpleTestCase):
 
     def test_empty_text_scores_zero(self):
         self.assertEqual(compute_relevancy("", "", keywords=[_KW("Debswana")]), 0.0)
+
+    def test_scores_body_only_match(self):
+        # Term absent from headline/summary but present in body still scores —
+        # matches _matched_terms' capture scope (title + body) in bridge.py, so
+        # a captured article never silently scores 0 for this reason.
+        score = compute_relevancy(
+            "EFF's Thambo promises 5-year plan", "",
+            body="Sinawo Thambo, the party's spokesperson, laid out the plan today.",
+            keywords=[_KW("Sinawo Thambo", "personnel")],
+        )
+        self.assertEqual(score, 30.0)
+
+    def test_body_defaults_to_empty(self):
+        # Omitting body entirely behaves exactly as before.
+        self.assertEqual(compute_relevancy("Debswana wins", "", keywords=[_KW("Debswana")]), 50.0)

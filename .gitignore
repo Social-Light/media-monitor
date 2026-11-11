@@ -157,6 +157,9 @@ activemq-data/
 .venv
 env/
 venv/
+
+# Live credentials (X scraper session cookies, etc.) — never committed
+secrets/
 ENV/
 env.bak/
 venv.bak/
@@ -235,3 +238,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+backups/
+
+# local scratch, collected static, one-off data exports
+_tmp_*.py
+staticfiles/
+media_sources_*.csv
