@@ -288,6 +288,65 @@ def _ingest_social_posts(seed: SeedSource, items: list[dict]) -> dict:
 
 # ── Task 1 — single seed ──────────────────────────────────────────────────────
 
+# ── Queued-seed lock ──────────────────────────────────────────────────────────
+#
+# run_all_seeds fires every 5 minutes and enqueues every seed whose
+# last_crawled_at is old enough. last_crawled_at is only stamped when the task
+# actually *runs*, so whenever the worker queue is backed up the same seed was
+# enqueued again on every tick. On 2026-11-26 the queue held 91k
+# run_seed_discovery tasks for 789 seeds (up to 221 copies each); every copy
+# made a real search/API call. That burned both Tavily accounts' monthly
+# credits in five days and hammered SearXNG/Apify/Serper.
+#
+# The fix: a Redis key per seed, set (NX) when the seed is enqueued and deleted
+# when its task finishes. While the key exists the seed is not enqueued again.
+# The key has a TTL so a task lost to a worker crash can't block its seed
+# forever. Any Redis error fails open (dispatch as before) — the crawler must
+# never stop crawling because the lock store is unavailable.
+
+SEED_QUEUE_LOCK_PREFIX = "media_monitor:seed_queued:"
+SEED_QUEUE_LOCK_MIN_TTL = 6 * 3600   # seconds
+
+
+def _lock_redis():
+    """Redis client for the lock, or None when the lock is disabled
+    (SEED_QUEUE_LOCK_REDIS_URL = "" — the test settings do this so tests never
+    touch the live broker)."""
+    import redis
+    from django.conf import settings
+    url = getattr(settings, "SEED_QUEUE_LOCK_REDIS_URL", settings.CELERY_BROKER_URL)
+    if not url:
+        return None
+    return redis.Redis.from_url(url, socket_connect_timeout=2, socket_timeout=2)
+
+
+def _seed_queue_lock_ttl(seed) -> int:
+    return max(SEED_QUEUE_LOCK_MIN_TTL, int(seed.crawl_interval or 0) * 60)
+
+
+def _claim_seed_queue_lock(seed) -> bool:
+    """True if this seed may be enqueued now (no copy of it is already waiting)."""
+    try:
+        r = _lock_redis()
+        if r is None:
+            return True
+        return bool(r.set(f"{SEED_QUEUE_LOCK_PREFIX}{seed.pk}", "1",
+                          nx=True, ex=_seed_queue_lock_ttl(seed)))
+    except Exception:
+        logger.warning("seed queue lock unavailable; dispatching seed %d without it",
+                       seed.pk, exc_info=True)
+        return True
+
+
+def _release_seed_queue_lock(seed_id: int) -> None:
+    try:
+        r = _lock_redis()
+        if r is not None:
+            r.delete(f"{SEED_QUEUE_LOCK_PREFIX}{seed_id}")
+    except Exception:
+        logger.warning("could not release seed queue lock for seed %d", seed_id, exc_info=True)
+
+
 @shared_task(
     bind=True,
     name="discovery.run_seed_discovery",
@@ -295,6 +354,22 @@ def _ingest_social_posts(seed: SeedSource, items: list[dict]) -> dict:
     default_retry_delay=60,   # seconds between retries
 )
 def run_seed_discovery(self, seed_id: int) -> dict:
+    """Celery entry point: runs _run_seed_discovery, then frees the seed's
+    queued-lock so run_all_seeds can enqueue it again when it is next due.
+    The lock is kept while a retry is pending, so the retry is the only copy."""
+    from celery.exceptions import Retry
+    retrying = False
+    try:
+        return _run_seed_discovery(self, seed_id)
+    except Retry:
+        retrying = True
+        raise
+    finally:
+        if not retrying:
+            _release_seed_queue_lock(seed_id)
+
+
+def _run_seed_discovery(self, seed_id: int) -> dict:
     """
     Run the full discovery pipeline for one SeedSource.
 
@@ -416,6 +491,8 @@ def run_all_seeds() -> dict:
         if _seed_org_deactivated(seed, deactivated):
             continue
         if seed.is_due:
+            if not _claim_seed_queue_lock(seed):
+                continue   # a copy of this seed is already waiting in the queue
             run_seed_discovery.delay(seed.pk)
             dispatched.append(seed.pk)
             logger.info("run_all_seeds: dispatched seed=%d (%s)", seed.pk, seed.name)

@@ -25,3 +25,7 @@ LOGGING = {
     "handlers": {"null": {"class": "logging.NullHandler"}},
     "root": {"handlers": ["null"], "level": "CRITICAL"},
 }
+
+# Tests must never read/write the live broker's seed queue-lock keys
+# (discovery/tasks.py _lock_redis) — "" disables the lock.
+SEED_QUEUE_LOCK_REDIS_URL = ""

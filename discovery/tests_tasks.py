@@ -5,7 +5,7 @@ Tasks are run synchronously with .apply() so no broker is needed.
 All service calls are patched so no network access is required.
 """
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.test import TestCase
 from django.utils import timezone
@@ -315,6 +315,72 @@ class RunAllSeedsTaskTests(TestCase):
     def test_empty_db_returns_zero(self):
         result = run_all_seeds.apply()
         self.assertEqual(result.result["total"], 0)
+
+
+# ── queued-seed lock (no duplicate enqueues while the queue is backed up) ─────
+
+class _FakeRedis:
+    def __init__(self):
+        self.store = {}
+    def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.store:
+            return None
+        self.store[key] = (value, ex)
+        return True
+    def delete(self, key):
+        self.store.pop(key, None)
+
+
+class SeedQueueLockTests(TestCase):
+
+    def setUp(self):
+        self.fake = _FakeRedis()
+        p = patch("discovery.tasks._lock_redis", return_value=self.fake)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_due_seed_is_not_enqueued_twice_while_waiting(self):
+        seed = make_seed(name="Feed A", url="https://a.com/feed")
+        with patch("discovery.tasks.run_seed_discovery.delay") as mock_delay:
+            first = run_all_seeds.apply().result
+            second = run_all_seeds.apply().result   # next 5-min tick, task not run yet
+        self.assertEqual(first["dispatched"], [seed.pk])
+        self.assertEqual(second["dispatched"], [])
+        self.assertEqual(mock_delay.call_count, 1)
+
+    def test_lock_ttl_is_at_least_six_hours_or_the_interval(self):
+        short = make_seed(name="Short", url="https://s.com/feed", crawl_interval=60)
+        long_ = make_seed(name="Long", url="https://l.com/feed", crawl_interval=1440)
+        with patch("discovery.tasks.run_seed_discovery.delay"):
+            run_all_seeds.apply()
+        self.assertEqual(self.fake.store[f"media_monitor:seed_queued:{short.pk}"][1], 6 * 3600)
+        self.assertEqual(self.fake.store[f"media_monitor:seed_queued:{long_.pk}"][1], 1440 * 60)
+
+    def test_finished_task_releases_lock(self):
+        seed = make_seed(name="Feed A", url="https://a.com/feed")
+        with patch("discovery.tasks.run_seed_discovery.delay"):
+            run_all_seeds.apply()
+        self.assertIn(f"media_monitor:seed_queued:{seed.pk}", self.fake.store)
+        with patch("discovery.tasks.run_discovery", return_value=[]):
+            run_seed_discovery.apply(args=[seed.pk])
+        self.assertNotIn(f"media_monitor:seed_queued:{seed.pk}", self.fake.store)
+
+    def test_failed_task_releases_lock_after_last_retry(self):
+        seed = make_seed(name="Feed A", url="https://a.com/feed")
+        self.fake.set(f"media_monitor:seed_queued:{seed.pk}", "1", nx=True, ex=60)
+        with patch("discovery.tasks.run_discovery", side_effect=RuntimeError("boom")):
+            run_seed_discovery.apply(args=[seed.pk])   # eager: retries run inline, then fail
+        self.assertNotIn(f"media_monitor:seed_queued:{seed.pk}", self.fake.store)
+
+    def test_redis_outage_fails_open(self):
+        seed = make_seed(name="Feed A", url="https://a.com/feed")
+        broken = MagicMock()
+        broken.set.side_effect = ConnectionError("redis down")
+        with patch("discovery.tasks._lock_redis", return_value=broken), \
+             patch("discovery.tasks.run_seed_discovery.delay") as mock_delay:
+            result = run_all_seeds.apply().result
+        self.assertEqual(result["dispatched"], [seed.pk])
+        mock_delay.assert_called_once()
 
 
 # ── _search_result_to_social_post (Tavily-etc. "ingest_as_social" bridge) ──────
