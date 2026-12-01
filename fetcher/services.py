@@ -25,8 +25,11 @@ Design notes:
   - Neither function raises — errors are caught, logged, and written
     to the model so the pipeline keeps running for other URLs.
 """
+import json
 import logging
+import re
 import time
+from datetime import datetime
 from urllib.parse import urlparse
 
 import newspaper
@@ -129,6 +132,74 @@ def fetch_page(discovered_url: DiscoveredURL):
         return None
 
 
+
+# ── Publish-date fallback ─────────────────────────────────────────────────────
+# newspaper3k misses dates on some CMSes (e.g. Blogger, where bwtechzone's BSB
+# results stories carried datePublished in JSON-LD and <time datetime>, yet
+# parsed as undated and were dropped by the current-month news gate).
+
+_JSONLD_RE = re.compile(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>', re.S | re.I)
+_META_DATE_RE = re.compile(
+    r'<meta[^>]+(?:property|name|itemprop)=["\'](?:article:published_time|og:published_time|'
+    r'datePublished|pubdate|publishdate|date|dc\.date)["\'][^>]*content=["\']([^"\']+)["\']', re.I)
+_TIME_RE = re.compile(r'<time[^>]*datetime=["\']([^"\']+)["\']', re.I)
+_URL_DATE_RE = re.compile(r'/(20\d{2})/(0[1-9]|1[0-2])(?:/([0-2]\d|3[01]))?/')
+
+
+def _parse_iso(value):
+    from django.utils import timezone
+    try:
+        dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if timezone.is_naive(dt):
+        dt = timezone.make_aware(dt)
+    return dt
+
+
+def _jsonld_date(node):
+    if isinstance(node, list):
+        for item in node:
+            found = _jsonld_date(item)
+            if found:
+                return found
+    elif isinstance(node, dict):
+        if node.get("datePublished"):
+            return node["datePublished"]
+        for key in ("@graph", "mainEntity"):
+            if key in node:
+                found = _jsonld_date(node[key])
+                if found:
+                    return found
+    return None
+
+
+def _fallback_published_at(raw_html, url):
+    """Best-effort publish date when newspaper3k found none. Never raises."""
+    from django.utils import timezone
+    html = raw_html or ""
+    try:
+        for block in _JSONLD_RE.findall(html):
+            try:
+                dt = _parse_iso(_jsonld_date(json.loads(block.strip())))
+            except ValueError:
+                continue
+            if dt:
+                return dt
+        for regex in (_META_DATE_RE, _TIME_RE):
+            match = regex.search(html)
+            dt = _parse_iso(match.group(1)) if match else None
+            if dt:
+                return dt
+        match = _URL_DATE_RE.search(urlparse(url).path + "/")
+        if match:
+            year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3) or 1)
+            return timezone.make_aware(datetime(year, month, day))
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("Fallback date extraction failed for %s: %s", url, exc)
+    return None
+
+
 # ── Step 2: Parse ─────────────────────────────────────────────────────────────
 
 def parse_page(fetched_page, date_range=None):
@@ -178,6 +249,9 @@ def parse_page(fetched_page, date_range=None):
         body_text    = overrides.get('body_text',    body_text)
         author       = overrides.get('author',       author)
         published_at = overrides.get('published_at', published_at)
+
+    if published_at is None:
+        published_at = _fallback_published_at(fetched_page.raw_html, url)
 
     # Build tags from meta_keywords + tags set
     tags = _collect_tags(article)
