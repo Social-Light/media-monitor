@@ -337,6 +337,12 @@ def run_discovery(seed) -> list[dict]:
                 kwargs["categories"] = meta["categories"]
             if "time_range" in meta:
                 kwargs["time_range"] = meta["time_range"]
+        # Google News RSS (discovery/services/google_news.py): country edition
+        # and look-back window.
+        elif provider == "google_news":
+            for key in ("gl", "hl", "when"):
+                if key in meta:
+                    kwargs[key] = meta[key]
         return search(**kwargs)
 
     # ── Social media (Apify, or a direct-to-platform / self-hosted alternative) ──

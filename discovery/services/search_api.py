@@ -574,7 +574,11 @@ def search(query: str, provider: str = "bing", **kwargs) -> list[dict]:
         return search_tavily(query, **kwargs)
     elif provider == "searxng":
         return search_searxng(query, **kwargs)
+    elif provider == "google_news":
+        from .google_news import search_google_news
+        return search_google_news(query, **kwargs)
     else:
         raise ValueError(
-            f"Unknown search provider '{provider}'. Use 'bing', 'google', 'serper', 'tavily', or 'searxng'."
+            f"Unknown search provider '{provider}'. Use 'bing', 'google', 'serper', 'tavily', "
+            "'searxng' or 'google_news'."
         )
